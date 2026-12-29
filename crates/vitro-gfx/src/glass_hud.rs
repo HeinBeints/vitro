@@ -99,7 +99,12 @@ pub enum HudControl {
     CopyButton,
     SaveExportButton,
     PrintButton,
-    ShareButton,
+
+    // Top-Right Circular Settings Pill & Popover
+    SettingsButton,
+    SettingsPopoverBackground,
+    UiScaleSlider,
+    ResetUiScale,
 
     // Very Narrow Full-Width Bottom Status Bar
     BottomBarBackground,
@@ -149,6 +154,13 @@ pub struct HudLayout {
     /// Left-sided floating glass action pill below top bar (auto-hides on idle).
     pub action_pill: Option<RectF>,
     pub action_pill_opacity: f32,
+    /// Top-right circular glass settings pill below top bar.
+    pub settings_pill: Option<RectF>,
+    pub settings_pill_opacity: f32,
+    /// Frosted glass Settings popover (UI Scale slider, expandable for future settings).
+    pub settings_popover: Option<RectF>,
+    pub settings_popover_opacity: f32,
+    pub ui_scale_slider_track: RectF,
     /// Very narrow full-width frosted bottom status bar (always visible unless fullscreen).
     pub bottom_pill: Option<RectF>,
     pub bottom_pill_opacity: f32,
@@ -173,11 +185,21 @@ pub struct HudLayout {
 }
 
 impl HudLayout {
-    /// Computes crisp DPI-scaled physical pixel rects for all v0.2 glass chrome, pills, arrows, and Inspector drawer.
+    /// Computes crisp DPI- + resolution- + user-scale-aware physical pixel rects for all v0.2 glass chrome.
     pub fn compute(state: &AppState) -> Self {
-        let s = (state.dpi.max(96) as f32) / 96.0;
+        let base_dpi = (state.dpi.max(96) as f32) / 96.0;
         let vp_w = state.viewport.width.max(1.0);
         let vp_h = state.viewport.height.max(1.0);
+
+        // Gentle automatic comfort boost on high-res (1440p/2K/4K) viewports at 100% DPI
+        // so buttons & icons stay comfortable to click without looking tiny.
+        let res_boost = if base_dpi < 1.25 {
+            (vp_w / 1380.0).max(vp_h / 860.0).clamp(1.0, 1.32)
+        } else {
+            1.0
+        };
+        let user_scale = state.config.ui_scale.clamp(0.75, 1.75);
+        let s = (base_dpi * res_boost * user_scale).clamp(0.75, 2.6);
 
         let mut layout = Self {
             dpi_scale: s,
@@ -187,12 +209,12 @@ impl HudLayout {
         let margin = 12.0 * s;
         let show_bars = !state.hud.fullscreen;
         let top_bar_h = if show_bars && vp_h >= 100.0 * s {
-            32.0 * s
+            34.0 * s
         } else {
             0.0
         };
         let bottom_bar_h = if show_bars && vp_h >= 120.0 * s {
-            26.0 * s
+            28.0 * s
         } else {
             0.0
         };
@@ -370,13 +392,12 @@ impl HudLayout {
                 HudControl::CopyButton,
                 HudControl::SaveExportButton,
                 HudControl::PrintButton,
-                HudControl::ShareButton,
             ];
             let pad_x = 8.0 * s;
-            let btn_w = 30.0 * s;
-            let btn_h = 26.0 * s;
+            let btn_w = 34.0 * s;
+            let btn_h = 28.0 * s;
             let gap = 4.0 * s;
-            let pill_h = 36.0 * s;
+            let pill_h = 40.0 * s;
             let pill_w = pad_x * 2.0
                 + (action_buttons.len() as f32) * btn_w
                 + ((action_buttons.len() - 1) as f32) * gap;
@@ -396,6 +417,55 @@ impl HudLayout {
                     });
                     x += btn_w + gap;
                 }
+            }
+        }
+
+        // 3b. Top-Right Circular Settings Pill & Frosted Settings Popover
+        let settings_vis = if state.hud.settings_open {
+            1.0
+        } else {
+            hud_opacity
+        };
+        if settings_vis > 0.01 && vp_h >= 120.0 * s && usable_w >= 140.0 * s {
+            let pill_d = 40.0 * s;
+            let pill_x = (usable_w - margin - pill_d).max(margin);
+            let pill_y = top_bar_h + 10.0 * s;
+            let pill = RectF::new(pill_x, pill_y, pill_d, pill_d);
+            layout.settings_pill = Some(pill);
+            layout.settings_pill_opacity = settings_vis;
+            layout.controls.push(HudRegion {
+                control: HudControl::SettingsButton,
+                rect: pill,
+            });
+
+            if state.hud.settings_open {
+                let pop_w = (228.0 * s).min((usable_w - 2.0 * margin).max(160.0 * s));
+                let pop_h = 94.0 * s;
+                let pop_x = (pill.right() - pop_w).max(margin);
+                let pop_y = pill.bottom() + 8.0 * s;
+                let pop = RectF::new(pop_x, pop_y, pop_w, pop_h);
+                layout.settings_popover = Some(pop);
+                layout.settings_popover_opacity = 1.0;
+
+                let pad = 12.0 * s;
+                let inner_x = pop.x + pad;
+                let inner_w = (pop.w - 2.0 * pad).max(40.0 * s);
+
+                let reset_w = 48.0 * s;
+                let reset_h = 20.0 * s;
+                layout.controls.push(HudRegion {
+                    control: HudControl::ResetUiScale,
+                    rect: RectF::new(inner_x + inner_w - reset_w, pop.y + pad, reset_w, reset_h),
+                });
+
+                let slider_y = pop.y + pad + 44.0 * s;
+                let slider_h = 22.0 * s;
+                let slider_rect = RectF::new(inner_x, slider_y, inner_w, slider_h);
+                layout.ui_scale_slider_track = slider_rect;
+                layout.controls.push(HudRegion {
+                    control: HudControl::UiScaleSlider,
+                    rect: slider_rect,
+                });
             }
         }
 
@@ -480,6 +550,12 @@ impl HudLayout {
         }
 
         // Append container background hit targets last so specific buttons win hit testing.
+        if let Some(r) = layout.settings_popover {
+            layout.controls.push(HudRegion {
+                control: HudControl::SettingsPopoverBackground,
+                rect: r,
+            });
+        }
         if let Some(r) = layout.inspector_drawer {
             layout.controls.push(HudRegion {
                 control: HudControl::InspectorDrawerBackground,
@@ -526,6 +602,8 @@ impl HudLayout {
     pub fn is_over_hud(&self, x: f32, y: f32) -> bool {
         self.top_pill.is_some_and(|r| r.contains(x, y))
             || self.action_pill.is_some_and(|r| r.contains(x, y))
+            || self.settings_pill.is_some_and(|r| r.contains(x, y))
+            || self.settings_popover.is_some_and(|r| r.contains(x, y))
             || self.bottom_pill.is_some_and(|r| r.contains(x, y))
             || self.left_arrow.is_some_and(|r| r.contains(x, y))
             || self.right_arrow.is_some_and(|r| r.contains(x, y))
@@ -536,6 +614,8 @@ impl HudLayout {
     pub fn has_visible_glass(&self) -> bool {
         self.top_pill.is_some()
             || self.action_pill.is_some()
+            || self.settings_pill.is_some()
+            || self.settings_popover.is_some()
             || self.bottom_pill.is_some()
             || self.left_arrow.is_some()
             || self.right_arrow.is_some()
@@ -908,6 +988,24 @@ impl GlassHudPass {
                 [0.071, 0.071, 0.086, 0.58],
                 layout.action_pill_opacity,
                 14.0 * s,
+            )?;
+        }
+        if let Some(rect) = layout.settings_pill {
+            draw_panel(
+                rect,
+                rect.h * 0.5,
+                [0.071, 0.071, 0.086, 0.58],
+                layout.settings_pill_opacity,
+                14.0 * s,
+            )?;
+        }
+        if let Some(rect) = layout.settings_popover {
+            draw_panel(
+                rect,
+                14.0 * s,
+                [0.067, 0.071, 0.092, 0.72],
+                layout.settings_popover_opacity,
+                18.0 * s,
             )?;
         }
         if let Some(rect) = layout.bottom_pill {

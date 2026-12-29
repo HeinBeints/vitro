@@ -61,10 +61,9 @@ pub enum Action {
     CopyFilePath,
     CopyCursorPixel,
 
-    // v0.2 Quick Actions (Rotate, Share, Print, Save/Export)
+    // v0.2 Quick Actions (Rotate, Print, Save/Export)
     RotateCw90,
     PrintImage,
-    ShareImage,
     SaveOrExportImage,
 
     // Animated GIF/WebP playback

@@ -215,6 +215,18 @@ impl D2dOverlay {
         if let Some(pill) = layout.action_pill {
             self.draw_action_pill(pill, layout.action_pill_opacity, layout, hovered);
         }
+        if let Some(pill) = layout.settings_pill {
+            self.draw_settings_pill(pill, layout.settings_pill_opacity, state, layout, hovered);
+        }
+        if let Some(pop) = layout.settings_popover {
+            self.draw_settings_popover(
+                pop,
+                layout.settings_popover_opacity,
+                state,
+                layout,
+                hovered,
+            );
+        }
         if let Some(pill) = layout.bottom_pill {
             self.draw_bottom_pill(pill, layout.bottom_pill_opacity, state, layout, hovered);
         }
@@ -489,13 +501,34 @@ impl D2dOverlay {
                 self.stroke_rounded(body, 1.4 * s, color, stroke);
                 self.stroke_rounded(bot_paper, 0.8 * s, color, stroke);
             }
-            HudControl::ShareButton => {
-                // Share arrow out of rounded box
-                let tray = RectF::new(cx - 4.6 * s, cy - 1.0 * s, 9.2 * s, 6.0 * s);
-                self.stroke_rounded(tray, 1.5 * s, color, stroke);
-                self.draw_line(cx, cy + 1.2 * s, cx, cy - 5.4 * s, stroke);
-                self.draw_line(cx - 2.8 * s, cy - 2.8 * s, cx, cy - 5.4 * s, stroke);
-                self.draw_line(cx + 2.8 * s, cy - 2.8 * s, cx, cy - 5.4 * s, stroke);
+            HudControl::SettingsButton => {
+                // Minimal crisp gear icon (center ring + 6 teeth)
+                let center_ring = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 2.5 * s,
+                    radiusY: 2.5 * s,
+                };
+                let outer_ring = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: 5.0 * s,
+                    radiusY: 5.0 * s,
+                };
+                unsafe {
+                    self.ctx
+                        .DrawEllipse(&center_ring, &self.brush, stroke, None);
+                    self.ctx.DrawEllipse(&outer_ring, &self.brush, stroke, None);
+                }
+                for i in 0..6 {
+                    let ang = (i as f32) * std::f32::consts::FRAC_PI_3;
+                    let (sin_a, cos_a) = ang.sin_cos();
+                    self.draw_line(
+                        cx + cos_a * 4.8 * s,
+                        cy + sin_a * 4.8 * s,
+                        cx + cos_a * 6.8 * s,
+                        cy + sin_a * 6.8 * s,
+                        (stroke * 1.15).max(1.2),
+                    );
+                }
             }
             _ => {}
         }
@@ -518,7 +551,6 @@ impl D2dOverlay {
             (HudControl::CopyButton, false),
             (HudControl::SaveExportButton, false),
             (HudControl::PrintButton, false),
-            (HudControl::ShareButton, false),
         ];
 
         for (ctrl, is_destructive) in buttons {
@@ -540,6 +572,134 @@ impl D2dOverlay {
                 rgba(0.94, 0.96, 1.0, 0.92 * alpha)
             };
             self.draw_top_icon(ctrl, rect, icon_col, s);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Top-Right Circular Settings Pill & Frosted Settings Popover
+    // -----------------------------------------------------------------------
+    fn draw_settings_pill(
+        &self,
+        pill: RectF,
+        alpha: f32,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
+        let active = state.hud.settings_open;
+        let is_hover = hovered == Some(HudControl::SettingsButton);
+        if active || is_hover {
+            let fill = if active {
+                rgba(0.36, 0.78, 0.98, 0.28 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+            };
+            self.fill_rounded(pill, pill.h * 0.5, fill);
+        }
+        let col = if active {
+            rgba(0.62, 0.92, 1.0, 0.98 * alpha)
+        } else {
+            rgba(0.94, 0.96, 1.0, 0.92 * alpha)
+        };
+        self.draw_top_icon(HudControl::SettingsButton, pill, col, s);
+    }
+
+    fn draw_settings_popover(
+        &self,
+        pop: RectF,
+        alpha: f32,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
+        let pad = 12.0 * s;
+        let inner_x = pop.x + pad;
+        let inner_w = (pop.w - 2.0 * pad).max(40.0 * s);
+        let fmts = self.formats.as_ref().unwrap();
+
+        self.draw_text(
+            "SETTINGS",
+            &fmts.small,
+            RectF::new(inner_x, pop.y + pad, inner_w - 54.0 * s, 20.0 * s),
+            rgba(0.68, 0.86, 1.0, 0.92 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+
+        if let Some(reset_rect) = layout.control_rect(HudControl::ResetUiScale) {
+            let hover = hovered == Some(HudControl::ResetUiScale);
+            self.fill_rounded(
+                reset_rect,
+                6.0 * s,
+                rgba(1.0, 1.0, 1.0, if hover { 0.18 } else { 0.08 } * alpha),
+            );
+            self.draw_text(
+                "Reset",
+                &fmts.small,
+                reset_rect,
+                rgba(0.94, 0.96, 1.0, 0.90 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        let scale_pct = (state.config.ui_scale * 100.0).round() as i32;
+        let label_y = pop.y + pad + 24.0 * s;
+        self.draw_text(
+            "UI Scale",
+            &fmts.body,
+            RectF::new(inner_x, label_y, inner_w * 0.6, 18.0 * s),
+            rgba(0.92, 0.95, 1.0, 0.92 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+        self.draw_text(
+            &format!("{scale_pct}%"),
+            &fmts.mono,
+            RectF::new(inner_x + inner_w * 0.5, label_y, inner_w * 0.5, 18.0 * s),
+            rgba(0.66, 0.90, 1.0, 0.96 * alpha),
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+
+        // Interactive frosted slider track + cyan fill + circular thumb
+        let track = layout.ui_scale_slider_track;
+        let t = ((state.config.ui_scale - 0.75) / 1.0).clamp(0.0, 1.0);
+        let bar_h = 4.0 * s;
+        let bar_y = track.y + (track.h - bar_h) * 0.5;
+        self.fill_rounded(
+            RectF::new(track.x, bar_y, track.w, bar_h),
+            bar_h * 0.5,
+            rgba(1.0, 1.0, 1.0, 0.18 * alpha),
+        );
+        let fill_w = (track.w * t).max(bar_h);
+        self.fill_rounded(
+            RectF::new(track.x, bar_y, fill_w, bar_h),
+            bar_h * 0.5,
+            rgba(0.42, 0.84, 1.0, 0.85 * alpha),
+        );
+        let thumb_x = track.x + track.w * t;
+        let thumb_y = track.y + track.h * 0.5;
+        let thumb_r = if hovered == Some(HudControl::UiScaleSlider) {
+            6.5 * s
+        } else {
+            5.5 * s
+        };
+        unsafe {
+            self.brush.SetColor(&rgba(0.96, 0.98, 1.0, 0.98 * alpha));
+            self.ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: thumb_x,
+                        y: thumb_y,
+                    },
+                    radiusX: thumb_r,
+                    radiusY: thumb_r,
+                },
+                &self.brush,
+            );
         }
     }
 

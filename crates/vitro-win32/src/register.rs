@@ -77,7 +77,8 @@ pub fn build_registration_plan(exe_path: &Path) -> RegistrationPlan {
         .unwrap_or_default();
 
     let open_command = format!("\"{exe_str}\" \"%1\"");
-    let default_icon = format!("\"{exe_str}\",0");
+    let app_icon = format!("\"{exe_str}\",0");
+    let doc_icon = format!("\"{exe_str}\",1");
 
     let classes_progid = format!(r"Software\Classes\{PROG_ID}");
     let classes_app = format!(r"Software\Classes\Applications\{exe_name}");
@@ -86,7 +87,7 @@ pub fn build_registration_plan(exe_path: &Path) -> RegistrationPlan {
     let supported_types_key = format!(r"{classes_app}\SupportedTypes");
 
     let mut entries = vec![
-        // 1. ProgID: HKCU\Software\Classes\Vitro.Image
+        // 1. ProgID: HKCU\Software\Classes\Vitro.Image (uses branded image document icon at index 1)
         RegStringEntry {
             subkey: classes_progid.clone(),
             value_name: String::new(),
@@ -95,14 +96,14 @@ pub fn build_registration_plan(exe_path: &Path) -> RegistrationPlan {
         RegStringEntry {
             subkey: format!(r"{classes_progid}\DefaultIcon"),
             value_name: String::new(),
-            value_data: default_icon.clone(),
+            value_data: doc_icon,
         },
         RegStringEntry {
             subkey: format!(r"{classes_progid}\shell\open\command"),
             value_name: String::new(),
             value_data: open_command.clone(),
         },
-        // 2. Applications\<exe_name>
+        // 2. Applications\<exe_name> (uses Vitro app icon at index 0)
         RegStringEntry {
             subkey: classes_app.clone(),
             value_name: "FriendlyAppName".into(),
@@ -111,7 +112,7 @@ pub fn build_registration_plan(exe_path: &Path) -> RegistrationPlan {
         RegStringEntry {
             subkey: format!(r"{classes_app}\DefaultIcon"),
             value_name: String::new(),
-            value_data: default_icon,
+            value_data: app_icon,
         },
         RegStringEntry {
             subkey: format!(r"{classes_app}\shell\open\command"),

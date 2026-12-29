@@ -104,6 +104,8 @@ pub struct HudState {
     pub pinned_on_top: bool,
     /// Borderless fullscreen toggle (`F11`).
     pub fullscreen: bool,
+    /// Whether the top-right Settings popover is currently open.
+    pub settings_open: bool,
     /// Active alpha transparency backdrop (`B`).
     pub backdrop: AlphaBackdrop,
     /// Currently visible floating glass toast, if any.
@@ -132,6 +134,7 @@ impl HudState {
             pointer_over_hud: false,
             pinned_on_top: false,
             fullscreen: false,
+            settings_open: false,
             backdrop,
             active_toast: None,
             playback_paused: false,

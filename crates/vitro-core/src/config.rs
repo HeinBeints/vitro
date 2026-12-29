@@ -161,6 +161,8 @@ pub struct VitroConfig {
     pub cache_mb: usize,
     /// Floating HUD auto-hide delay in seconds.
     pub hud_auto_hide_sec: f32,
+    /// User UI scale multiplier (`0.75..=1.75`, default `1.0` applied on top of DPI/resolution scaling).
+    pub ui_scale: f32,
     /// Automatically slide open the Option 2 Inspector for `.exr`/`.hdr`/`.dds`/`.ktx2`/`.tga`.
     pub auto_open_inspector_for_pro_formats: bool,
     /// Which cull slot key (`1..=5`) the `F` (Flag/Pick) shortcut triggers.
@@ -182,6 +184,7 @@ impl Default for VitroConfig {
             default_alpha_backdrop: AlphaBackdrop::Acrylic,
             cache_mb: 512,
             hud_auto_hide_sec: 2.0,
+            ui_scale: 1.0,
             auto_open_inspector_for_pro_formats: true,
             flag_slot: 1,
             cull_slots: default_cull_slots(),
@@ -247,6 +250,24 @@ impl VitroConfig {
         }
     }
 
+    /// Saves this config to `path`, creating parent directories if needed.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = self.to_toml_string()?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    /// Saves this config to `%APPDATA%\Vitro\vitro.toml`.
+    pub fn save_to_default_path(&self) -> Result<(), ConfigError> {
+        if let Some(path) = Self::default_path() {
+            self.save_to_path(&path)?;
+        }
+        Ok(())
+    }
+
     /// Default per-user config location (`%APPDATA%\Vitro\vitro.toml` on Windows).
     pub fn default_path() -> Option<PathBuf> {
         std::env::var_os("APPDATA")
@@ -263,6 +284,10 @@ impl VitroConfig {
     pub fn sanitize(&mut self) {
         self.cache_mb = self.cache_mb.clamp(32, 8192);
         self.hud_auto_hide_sec = self.hud_auto_hide_sec.clamp(0.25, 30.0);
+        if !self.ui_scale.is_finite() {
+            self.ui_scale = 1.0;
+        }
+        self.ui_scale = self.ui_scale.clamp(0.75, 1.75);
         self.flag_slot = self.flag_slot.clamp(1, 5);
         for slot in &mut self.cull_slots {
             if slot.label.is_empty() {

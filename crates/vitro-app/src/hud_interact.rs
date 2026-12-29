@@ -8,11 +8,12 @@ use vitro_win32::{CursorShape, HitTestRegion};
 use crate::controller::AppController;
 use crate::shortcuts::Action;
 
-/// Which inspector glass slider is currently captured by a left-button drag.
+/// Which glass slider is currently captured by a left-button drag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSlider {
     Ev,
     Gamma,
+    UiScale,
 }
 
 /// Side effect handled directly by the windowing/OS shell rather than [`AppController`].
@@ -51,10 +52,13 @@ pub fn cursor_for_hud_control(control: Option<HudControl>, dragging_canvas: bool
         Some(
             HudControl::TopBarBackground
             | HudControl::ActionPillBackground
+            | HudControl::SettingsPopoverBackground
             | HudControl::BottomBarBackground
             | HudControl::InspectorDrawerBackground,
         ) => CursorShape::Arrow,
-        Some(HudControl::EvSlider | HudControl::GammaSlider) => CursorShape::ResizeHorizontal,
+        Some(HudControl::EvSlider | HudControl::GammaSlider | HudControl::UiScaleSlider) => {
+            CursorShape::ResizeHorizontal
+        }
         Some(_) => CursorShape::Hand,
     }
 }
@@ -98,6 +102,15 @@ pub fn apply_slider_value(
                 });
             }
         }
+        ActiveSlider::UiScale => {
+            let raw = 0.75 + t * 1.0; // 0.75..=1.75
+            let snapped = if (raw - 1.0).abs() < 0.03 {
+                1.0
+            } else {
+                (raw * 20.0).round() / 20.0
+            };
+            controller.state.config.ui_scale = snapped.clamp(0.75, 1.75);
+        }
     }
     cmds.push(AppCommand::RequestRedraw);
     cmds
@@ -112,8 +125,26 @@ pub fn handle_hud_click(
     match hit.control {
         HudControl::TopBarBackground => (Vec::new(), None, HudWindowEffect::StartSystemMove),
         HudControl::ActionPillBackground
+        | HudControl::SettingsPopoverBackground
         | HudControl::BottomBarBackground
         | HudControl::InspectorDrawerBackground => (Vec::new(), None, HudWindowEffect::None),
+        HudControl::SettingsButton => {
+            controller.state.hud.settings_open = !controller.state.hud.settings_open;
+            (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
+        HudControl::UiScaleSlider => {
+            let cmds = apply_slider_value(controller, ActiveSlider::UiScale, hit.slider_t);
+            (cmds, Some(ActiveSlider::UiScale), HudWindowEffect::None)
+        }
+        HudControl::ResetUiScale => {
+            controller.state.config.ui_scale = 1.0;
+            let _ = controller.state.config.save_to_default_path();
+            controller
+                .state
+                .hud
+                .show_toast("UI Scale reset to 100%", ToastKind::Info);
+            (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
         HudControl::DeleteButton => (
             controller.dispatch_action(Action::DeleteToRecycleBin),
             None,
@@ -136,11 +167,6 @@ pub fn handle_hud_click(
         ),
         HudControl::PrintButton => (
             controller.dispatch_action(Action::PrintImage),
-            None,
-            HudWindowEffect::None,
-        ),
-        HudControl::ShareButton => (
-            controller.dispatch_action(Action::ShareImage),
             None,
             HudWindowEffect::None,
         ),

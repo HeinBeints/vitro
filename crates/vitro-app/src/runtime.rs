@@ -413,6 +413,7 @@ fn hydrate_and_run_loop(
                         let track = match slider {
                             ActiveSlider::Ev => renderer.hud_layout().ev_slider_track,
                             ActiveSlider::Gamma => renderer.hud_layout().gamma_slider_track,
+                            ActiveSlider::UiScale => renderer.hud_layout().ui_scale_slider_track,
                         };
                         let t = track.normalized_x(x);
                         cmds.extend(apply_slider_value(&mut controller, slider, t));
@@ -493,6 +494,9 @@ fn hydrate_and_run_loop(
                                     }
                                 }
                             } else {
+                                if controller.state.hud.settings_open {
+                                    controller.state.hud.settings_open = false;
+                                }
                                 dragging_canvas = true;
                                 last_drag_pos = [x, y];
                                 controller.state.camera.begin_drag();
@@ -505,6 +509,9 @@ fn hydrate_and_run_loop(
                                 controller.state.camera.end_drag(controller.state.viewport);
                                 window.set_cursor(vitro_win32::CursorShape::Arrow);
                                 needs_redraw = true;
+                            }
+                            if active_slider == Some(ActiveSlider::UiScale) {
+                                let _ = controller.state.config.save_to_default_path();
                             }
                             active_slider = None;
                         }

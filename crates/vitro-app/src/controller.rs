@@ -111,7 +111,10 @@ impl AppController {
                 cmds.push(AppCommand::RequestRedraw);
             }
             Action::DismissOrClose => {
-                if self.state.inspector.open {
+                if self.state.hud.settings_open {
+                    self.state.hud.settings_open = false;
+                    cmds.push(AppCommand::RequestRedraw);
+                } else if self.state.inspector.open {
                     self.state.inspector.close_drawer();
                     cmds.push(AppCommand::RequestRedraw);
                 } else {
@@ -185,9 +188,6 @@ impl AppController {
             }
             Action::PrintImage => {
                 cmds.push(AppCommand::PrintActiveFile);
-            }
-            Action::ShareImage => {
-                cmds.push(AppCommand::ShareActiveFile);
             }
             Action::SaveOrExportImage => {
                 cmds.push(AppCommand::SaveOrExportActiveImage);

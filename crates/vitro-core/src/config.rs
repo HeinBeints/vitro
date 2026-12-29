@@ -180,8 +180,8 @@ impl Default for VitroConfig {
         Self {
             warm_standby: false,
             window_mode: WindowMode::Multi,
-            backdrop: WindowBackdrop::Acrylic,
-            default_alpha_backdrop: AlphaBackdrop::Acrylic,
+            backdrop: WindowBackdrop::Solid,
+            default_alpha_backdrop: AlphaBackdrop::Dark,
             cache_mb: 512,
             hud_auto_hide_sec: 2.0,
             ui_scale: 1.0,

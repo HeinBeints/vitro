@@ -106,6 +106,14 @@ pub struct HudState {
     pub fullscreen: bool,
     /// Whether the top-right Settings popover is currently open.
     pub settings_open: bool,
+    /// Smooth Chrome-style popup animation progress (`0.0` closed .. `1.0` open).
+    pub settings_anim: f32,
+    /// Whether the right-click context menu is currently open.
+    pub context_menu_open: bool,
+    /// Anchor position `(x, y)` in physical pixels where the user right-clicked.
+    pub context_menu_pos: [f32; 2],
+    /// Smooth Chrome-style popup animation progress (`0.0` closed .. `1.0` open).
+    pub context_menu_anim: f32,
     /// Active alpha transparency backdrop (`B`).
     pub backdrop: AlphaBackdrop,
     /// Currently visible floating glass toast, if any.
@@ -135,6 +143,10 @@ impl HudState {
             pinned_on_top: false,
             fullscreen: false,
             settings_open: false,
+            settings_anim: 0.0,
+            context_menu_open: false,
+            context_menu_pos: [0.0, 0.0],
+            context_menu_anim: 0.0,
             backdrop,
             active_toast: None,
             playback_paused: false,
@@ -198,6 +210,30 @@ impl HudState {
             animating = true;
         } else {
             self.opacity = target_opacity;
+        }
+
+        // Smooth Chrome-style popup animation for Settings popover (~130ms open / ~90ms close).
+        let target_settings = if self.settings_open { 1.0 } else { 0.0 };
+        let s_diff = target_settings - self.settings_anim;
+        if s_diff.abs() > 0.005 {
+            let rate = if self.settings_open { 24.0 } else { 30.0 };
+            self.settings_anim =
+                (self.settings_anim + s_diff * (1.0 - (-rate * dt).exp())).clamp(0.0, 1.0);
+            animating = true;
+        } else {
+            self.settings_anim = target_settings;
+        }
+
+        // Smooth Chrome-style popup animation for Right-Click Context Menu.
+        let target_ctx = if self.context_menu_open { 1.0 } else { 0.0 };
+        let c_diff = target_ctx - self.context_menu_anim;
+        if c_diff.abs() > 0.005 {
+            let rate = if self.context_menu_open { 26.0 } else { 32.0 };
+            self.context_menu_anim =
+                (self.context_menu_anim + c_diff * (1.0 - (-rate * dt).exp())).clamp(0.0, 1.0);
+            animating = true;
+        } else {
+            self.context_menu_anim = target_ctx;
         }
 
         // Keep ticking while auto-hide countdown is pending (low-cost check can also use OS timer,

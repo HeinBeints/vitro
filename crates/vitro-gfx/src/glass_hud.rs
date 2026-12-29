@@ -95,7 +95,6 @@ pub enum HudControl {
     // Left-Sided Floating Action Glass Pill (auto-hides on idle)
     ActionPillBackground,
     DeleteButton,
-    RotateButton,
     CopyButton,
     SaveExportButton,
     PrintButton,
@@ -105,6 +104,21 @@ pub enum HudControl {
     SettingsPopoverBackground,
     UiScaleSlider,
     ResetUiScale,
+    WarmStandbyToggle,
+
+    // Right-Click Canvas Context Menu
+    ContextMenuBackground,
+    CtxZoomSlider,
+    CtxZoomReset,
+    CtxRotateCcw90,
+    CtxRotateCw90,
+    CtxRotate180,
+    CtxFlipH,
+    CtxFlipV,
+    CtxCopy,
+    CtxShowInFolder,
+    CtxSetWallpaper,
+    CtxDelete,
 
     // Very Narrow Full-Width Bottom Status Bar
     BottomBarBackground,
@@ -157,10 +171,14 @@ pub struct HudLayout {
     /// Top-right circular glass settings pill below top bar.
     pub settings_pill: Option<RectF>,
     pub settings_pill_opacity: f32,
-    /// Frosted glass Settings popover (UI Scale slider, expandable for future settings).
+    /// Frosted glass Settings popover (UI Scale slider, Warm Standby toggle).
     pub settings_popover: Option<RectF>,
     pub settings_popover_opacity: f32,
     pub ui_scale_slider_track: RectF,
+    /// Right-click frosted glass Context Menu (Zoom slider, View transforms, OS actions).
+    pub context_menu: Option<RectF>,
+    pub context_menu_opacity: f32,
+    pub ctx_zoom_slider_track: RectF,
     /// Very narrow full-width frosted bottom status bar (always visible unless fullscreen).
     pub bottom_pill: Option<RectF>,
     pub bottom_pill_opacity: f32,
@@ -388,7 +406,6 @@ impl HudLayout {
         if hud_opacity > 0.01 && vp_h >= 120.0 * s {
             let action_buttons = [
                 HudControl::DeleteButton,
-                HudControl::RotateButton,
                 HudControl::CopyButton,
                 HudControl::SaveExportButton,
                 HudControl::PrintButton,
@@ -420,8 +437,9 @@ impl HudLayout {
             }
         }
 
-        // 3b. Top-Right Circular Settings Pill & Frosted Settings Popover
-        let settings_vis = if state.hud.settings_open {
+        // 3b. Top-Right Circular Settings Pill & Chrome-Animated Settings Popover
+        let settings_anim = state.hud.settings_anim.clamp(0.0, 1.0);
+        let settings_vis = if state.hud.settings_open || settings_anim > 0.01 {
             1.0
         } else {
             hud_opacity
@@ -438,34 +456,51 @@ impl HudLayout {
                 rect: pill,
             });
 
-            if state.hud.settings_open {
-                let pop_w = (228.0 * s).min((usable_w - 2.0 * margin).max(160.0 * s));
-                let pop_h = 94.0 * s;
+            if settings_anim > 0.01 {
+                // Smooth cubic-out Chrome-style pop-up animation (slight drop-in + fade)
+                let ease = 1.0 - (1.0 - settings_anim).powi(3);
+                let pop_w = (236.0 * s).min((usable_w - 2.0 * margin).max(160.0 * s));
+                let pop_h = 134.0 * s;
+                let slide_y = (1.0 - ease) * (-8.0 * s);
                 let pop_x = (pill.right() - pop_w).max(margin);
-                let pop_y = pill.bottom() + 8.0 * s;
+                let pop_y = pill.bottom() + 8.0 * s + slide_y;
                 let pop = RectF::new(pop_x, pop_y, pop_w, pop_h);
                 layout.settings_popover = Some(pop);
-                layout.settings_popover_opacity = 1.0;
+                layout.settings_popover_opacity = ease;
 
-                let pad = 12.0 * s;
-                let inner_x = pop.x + pad;
-                let inner_w = (pop.w - 2.0 * pad).max(40.0 * s);
+                if state.hud.settings_open {
+                    let pad = 12.0 * s;
+                    let inner_x = pop.x + pad;
+                    let inner_w = (pop.w - 2.0 * pad).max(40.0 * s);
 
-                let reset_w = 48.0 * s;
-                let reset_h = 20.0 * s;
-                layout.controls.push(HudRegion {
-                    control: HudControl::ResetUiScale,
-                    rect: RectF::new(inner_x + inner_w - reset_w, pop.y + pad, reset_w, reset_h),
-                });
+                    let reset_w = 48.0 * s;
+                    let reset_h = 20.0 * s;
+                    layout.controls.push(HudRegion {
+                        control: HudControl::ResetUiScale,
+                        rect: RectF::new(
+                            inner_x + inner_w - reset_w,
+                            pop.y + pad,
+                            reset_w,
+                            reset_h,
+                        ),
+                    });
 
-                let slider_y = pop.y + pad + 44.0 * s;
-                let slider_h = 22.0 * s;
-                let slider_rect = RectF::new(inner_x, slider_y, inner_w, slider_h);
-                layout.ui_scale_slider_track = slider_rect;
-                layout.controls.push(HudRegion {
-                    control: HudControl::UiScaleSlider,
-                    rect: slider_rect,
-                });
+                    let slider_y = pop.y + pad + 44.0 * s;
+                    let slider_h = 22.0 * s;
+                    let slider_rect = RectF::new(inner_x, slider_y, inner_w, slider_h);
+                    layout.ui_scale_slider_track = slider_rect;
+                    layout.controls.push(HudRegion {
+                        control: HudControl::UiScaleSlider,
+                        rect: slider_rect,
+                    });
+
+                    let ws_y = pop.y + pad + 82.0 * s;
+                    let ws_h = 26.0 * s;
+                    layout.controls.push(HudRegion {
+                        control: HudControl::WarmStandbyToggle,
+                        rect: RectF::new(inner_x, ws_y, inner_w, ws_h),
+                    });
+                }
             }
         }
 
@@ -534,7 +569,100 @@ impl HudLayout {
             });
         }
 
-        // 6. Floating Glass Toast Notification Badge
+        // 6. Right-Click Frosted Context Menu (Zoom slider, View transforms, OS actions)
+        let ctx_anim = state.hud.context_menu_anim.clamp(0.0, 1.0);
+        if ctx_anim > 0.01 && vp_h >= 200.0 * s {
+            let ease = 1.0 - (1.0 - ctx_anim).powi(3);
+            let menu_w = (232.0 * s).min((vp_w - 2.0 * margin).max(180.0 * s));
+            let menu_h = 316.0 * s;
+            let raw_x = state.hud.context_menu_pos[0];
+            let raw_y = state.hud.context_menu_pos[1];
+            let clamped_x = raw_x.clamp(margin, (vp_w - margin - menu_w).max(margin));
+            let clamped_y = raw_y.clamp(
+                top_bar_h + 6.0 * s,
+                (bottom_bar_top - 6.0 * s - menu_h).max(top_bar_h + 6.0 * s),
+            );
+            let slide_y = (1.0 - ease) * (-6.0 * s);
+            let menu = RectF::new(clamped_x, clamped_y + slide_y, menu_w, menu_h);
+            layout.context_menu = Some(menu);
+            layout.context_menu_opacity = ease;
+
+            if state.hud.context_menu_open {
+                let pad = 10.0 * s;
+                let ix = menu.x + pad;
+                let iw = (menu.w - 2.0 * pad).max(40.0 * s);
+                let gap = 5.0 * s;
+                let half_w = (iw - gap) * 0.5;
+                let mut y = menu.y + pad;
+
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxZoomReset,
+                    rect: RectF::new(ix + iw - 54.0 * s, y, 54.0 * s, 18.0 * s),
+                });
+                y += 20.0 * s;
+                let zoom_track = RectF::new(ix, y, iw, 20.0 * s);
+                layout.ctx_zoom_slider_track = zoom_track;
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxZoomSlider,
+                    rect: zoom_track,
+                });
+                y += 26.0 * s;
+
+                y += 18.0 * s; // "VIEW" label row
+                let btn_h = 26.0 * s;
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxRotateCcw90,
+                    rect: RectF::new(ix, y, half_w, btn_h),
+                });
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxRotateCw90,
+                    rect: RectF::new(ix + half_w + gap, y, half_w, btn_h),
+                });
+                y += btn_h + gap;
+
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxRotate180,
+                    rect: RectF::new(ix, y, iw, btn_h),
+                });
+                y += btn_h + gap;
+
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxFlipH,
+                    rect: RectF::new(ix, y, half_w, btn_h),
+                });
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxFlipV,
+                    rect: RectF::new(ix + half_w + gap, y, half_w, btn_h),
+                });
+                y += btn_h + 12.0 * s;
+
+                let row_h = 26.0 * s;
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxCopy,
+                    rect: RectF::new(ix, y, iw, row_h),
+                });
+                y += row_h + 3.0 * s;
+
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxShowInFolder,
+                    rect: RectF::new(ix, y, iw, row_h),
+                });
+                y += row_h + 3.0 * s;
+
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxSetWallpaper,
+                    rect: RectF::new(ix, y, iw, row_h),
+                });
+                y += row_h + 10.0 * s;
+
+                layout.controls.push(HudRegion {
+                    control: HudControl::CtxDelete,
+                    rect: RectF::new(ix, y, iw, row_h),
+                });
+            }
+        }
+
+        // 7. Floating Glass Toast Notification Badge
         if let Some(toast) = &state.hud.active_toast {
             if toast.opacity > 0.01 {
                 let toast_h = 34.0 * s;
@@ -550,11 +678,21 @@ impl HudLayout {
         }
 
         // Append container background hit targets last so specific buttons win hit testing.
+        if let Some(r) = layout.context_menu {
+            if state.hud.context_menu_open {
+                layout.controls.push(HudRegion {
+                    control: HudControl::ContextMenuBackground,
+                    rect: r,
+                });
+            }
+        }
         if let Some(r) = layout.settings_popover {
-            layout.controls.push(HudRegion {
-                control: HudControl::SettingsPopoverBackground,
-                rect: r,
-            });
+            if state.hud.settings_open {
+                layout.controls.push(HudRegion {
+                    control: HudControl::SettingsPopoverBackground,
+                    rect: r,
+                });
+            }
         }
         if let Some(r) = layout.inspector_drawer {
             layout.controls.push(HudRegion {
@@ -604,6 +742,7 @@ impl HudLayout {
             || self.action_pill.is_some_and(|r| r.contains(x, y))
             || self.settings_pill.is_some_and(|r| r.contains(x, y))
             || self.settings_popover.is_some_and(|r| r.contains(x, y))
+            || self.context_menu.is_some_and(|r| r.contains(x, y))
             || self.bottom_pill.is_some_and(|r| r.contains(x, y))
             || self.left_arrow.is_some_and(|r| r.contains(x, y))
             || self.right_arrow.is_some_and(|r| r.contains(x, y))
@@ -616,6 +755,7 @@ impl HudLayout {
             || self.action_pill.is_some()
             || self.settings_pill.is_some()
             || self.settings_popover.is_some()
+            || self.context_menu.is_some()
             || self.bottom_pill.is_some()
             || self.left_arrow.is_some()
             || self.right_arrow.is_some()
@@ -952,13 +1092,13 @@ impl GlassHudPass {
                 corner_radius_px: radius_px,
                 border_width_px: (1.0 * s).max(1.0),
                 tint_color: tint,
-                rim_top_color: [1.0, 1.0, 1.0, 0.24],
-                rim_bottom_color: [1.0, 1.0, 1.0, 0.05],
-                shadow_color: [0.0, 0.0, 0.0, 0.34],
+                rim_top_color: [1.0, 1.0, 1.0, 0.14],
+                rim_bottom_color: [1.0, 1.0, 1.0, 0.04],
+                shadow_color: [0.0, 0.0, 0.0, 0.48],
                 shadow_offset_px: [0.0, 4.0 * s],
                 shadow_radius_px: shadow_radius,
-                vibrancy: 1.25,
-                grain_strength: 1.25 / 255.0,
+                vibrancy: 1.08,
+                grain_strength: 1.0 / 255.0,
                 opacity,
                 flags,
                 _pad: 0.0,
@@ -976,16 +1116,16 @@ impl GlassHudPass {
             draw_panel(
                 rect,
                 0.0,
-                [0.067, 0.071, 0.088, 0.62],
+                [0.022, 0.023, 0.028, 0.90],
                 layout.top_pill_opacity,
-                6.0 * s,
+                4.0 * s,
             )?;
         }
         if let Some(rect) = layout.action_pill {
             draw_panel(
                 rect,
                 rect.h * 0.5,
-                [0.071, 0.071, 0.086, 0.58],
+                [0.024, 0.025, 0.030, 0.90],
                 layout.action_pill_opacity,
                 14.0 * s,
             )?;
@@ -994,7 +1134,7 @@ impl GlassHudPass {
             draw_panel(
                 rect,
                 rect.h * 0.5,
-                [0.071, 0.071, 0.086, 0.58],
+                [0.024, 0.025, 0.030, 0.90],
                 layout.settings_pill_opacity,
                 14.0 * s,
             )?;
@@ -1002,8 +1142,8 @@ impl GlassHudPass {
         if let Some(rect) = layout.settings_popover {
             draw_panel(
                 rect,
-                14.0 * s,
-                [0.067, 0.071, 0.092, 0.72],
+                12.0 * s,
+                [0.022, 0.023, 0.028, 0.94],
                 layout.settings_popover_opacity,
                 18.0 * s,
             )?;
@@ -1012,16 +1152,16 @@ impl GlassHudPass {
             draw_panel(
                 rect,
                 0.0,
-                [0.067, 0.071, 0.088, 0.64],
+                [0.022, 0.023, 0.028, 0.90],
                 layout.bottom_pill_opacity,
-                6.0 * s,
+                4.0 * s,
             )?;
         }
         if let Some(rect) = layout.left_arrow {
             draw_panel(
                 rect,
                 rect.w * 0.5,
-                [0.071, 0.071, 0.086, 0.52],
+                [0.024, 0.025, 0.030, 0.86],
                 layout.arrow_opacity,
                 10.0 * s,
             )?;
@@ -1030,7 +1170,7 @@ impl GlassHudPass {
             draw_panel(
                 rect,
                 rect.w * 0.5,
-                [0.071, 0.071, 0.086, 0.52],
+                [0.024, 0.025, 0.030, 0.86],
                 layout.arrow_opacity,
                 10.0 * s,
             )?;
@@ -1039,7 +1179,7 @@ impl GlassHudPass {
             draw_panel(
                 rect,
                 rect.h * 0.5,
-                [0.086, 0.090, 0.114, 0.72],
+                [0.024, 0.025, 0.030, 0.92],
                 layout.toast_opacity,
                 14.0 * s,
             )?;
@@ -1047,10 +1187,19 @@ impl GlassHudPass {
         if let Some(rect) = layout.inspector_drawer {
             draw_panel(
                 rect,
-                16.0 * s,
-                [0.067, 0.071, 0.090, 0.64],
+                14.0 * s,
+                [0.022, 0.023, 0.028, 0.92],
                 layout.inspector_opacity,
-                20.0 * s,
+                18.0 * s,
+            )?;
+        }
+        if let Some(rect) = layout.context_menu {
+            draw_panel(
+                rect,
+                12.0 * s,
+                [0.020, 0.021, 0.026, 0.95],
+                layout.context_menu_opacity,
+                18.0 * s,
             )?;
         }
 

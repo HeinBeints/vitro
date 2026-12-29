@@ -53,8 +53,22 @@ pub enum AppCommand {
     CopyTextToClipboard { text: String, toast: String },
     /// Read image from Windows clipboard (`Ctrl+V`).
     PasteImageFromClipboard,
-    /// Rotate the active uncompressed image 90° clockwise in memory and re-upload to VRAM.
+    /// Rotate the active uncompressed image 90° clockwise in memory (view-only, does not modify disk).
     RotateActiveImageCw90,
+    /// Rotate the active uncompressed image 90° counter-clockwise in memory (view-only).
+    RotateActiveImageCcw90,
+    /// Rotate the active uncompressed image 180° in memory (view-only).
+    RotateActiveImage180,
+    /// Flip the active uncompressed image horizontally in memory (view-only).
+    FlipActiveImageHorizontal,
+    /// Flip the active uncompressed image vertically in memory (view-only).
+    FlipActiveImageVertical,
+    /// Open Windows File Explorer with the active image file selected.
+    ShowInFolder,
+    /// Set the active image file as the Windows desktop wallpaper.
+    SetAsDesktopWallpaper,
+    /// Toggle Warm Standby IPC listener live and persist to `vitro.toml`.
+    SetWarmStandby(bool),
     /// Launch Windows Print Pictures wizard for the active image file.
     PrintActiveFile,
     /// Copy the active image file as `CF_HDROP` for instant pasting/sharing into any app.

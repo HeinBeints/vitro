@@ -31,7 +31,9 @@ use windows::Win32::UI::Shell::{
     FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
 };
 #[cfg(windows)]
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SW_SHOWNORMAL,
+};
 
 /// Selected export format from the native Save As dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,5 +304,64 @@ pub fn resolve_export_format(
         Some("jpg" | "jpeg") if !has_original => ExportFormat::Jpeg,
         Some("webp") if !has_original => ExportFormat::Webp,
         _ => by_filter,
+    }
+}
+
+/// Opens Windows File Explorer with `path` selected.
+pub fn show_in_folder(path: &Path) -> Result<(), Win32Error> {
+    #[cfg(windows)]
+    {
+        let verb = str_to_wide_null("open");
+        let exe = str_to_wide_null("explorer.exe");
+        let args = str_to_wide_null(&format!("/select,\"{}\"", path.display()));
+        let res = unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                PCWSTR::from_raw(verb.as_ptr()),
+                PCWSTR::from_raw(exe.as_ptr()),
+                PCWSTR::from_raw(args.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err(Win32Error::Api(format!(
+                "Failed to open Explorer for {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Sets `path` as the current Windows desktop wallpaper via `SystemParametersInfoW`.
+pub fn set_as_desktop_wallpaper(path: &Path) -> Result<(), Win32Error> {
+    #[cfg(windows)]
+    {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // Strip extended-length `\\?\` prefix which SystemParametersInfoW dislikes.
+        let clean_str = canonical.to_string_lossy();
+        let clean_str = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+        let wide = str_to_wide_null(clean_str);
+        unsafe {
+            SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                Some(wide.as_ptr().cast_mut().cast()),
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            )
+            .map_err(|e| Win32Error::Api(format!("SPI_SETDESKWALLPAPER failed: {e}")))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
     }
 }

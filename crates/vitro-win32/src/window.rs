@@ -1160,6 +1160,33 @@ fn apply_dwm_attributes(
     // Windows 11 rounded corners (build >= 22000).
     set_corner_preference(hwnd, version, square_corners);
 
+    // Disable Windows 11's fixed-height accent-colored caption strip (`DWMWA_CAPTION_COLOR = DWMWA_COLOR_NONE`)
+    // so resizing or scaling Vitro's custom top bar never exposes a misaligned teal/blue OS titlebar band.
+    if version.is_windows_11() {
+        const DWMWA_BORDER_COLOR: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE =
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(34);
+        const DWMWA_CAPTION_COLOR: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE =
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(35);
+        const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+        const DARK_BORDER_BGR: u32 = 0x0026_2422;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                (&DWMWA_COLOR_NONE as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&DARK_BORDER_BGR as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+    }
+
     // Windows 11 22H2+ native system backdrop (Acrylic / Mica / None).
     if !version.supports_system_backdrop() {
         return AppliedBackdrop::Win10Fallback;

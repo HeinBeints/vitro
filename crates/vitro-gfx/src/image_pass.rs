@@ -323,10 +323,31 @@ impl ImagePass {
     ) -> Result<(), GfxError> {
         let _span = vitro_trace::span("gfx", "ImagePass::draw");
 
+        let clear_rgba = match state.hud.backdrop {
+            vitro_core::AlphaBackdrop::Dark => {
+                if is_scrgb {
+                    [0.008, 0.0085, 0.010, 1.0]
+                } else {
+                    // Rich Antigravity-style dark charcoal grey (#141518)
+                    [0.078, 0.082, 0.094, 1.0]
+                }
+            }
+            vitro_core::AlphaBackdrop::Light => {
+                if is_scrgb {
+                    [0.82, 0.82, 0.85, 1.0]
+                } else {
+                    [0.92, 0.92, 0.94, 1.0]
+                }
+            }
+            vitro_core::AlphaBackdrop::Acrylic | vitro_core::AlphaBackdrop::Checkerboard => {
+                // Clear to transparent black (premultiplied 0,0,0,0) for Acrylic/Mica glass canvas.
+                [0.0, 0.0, 0.0, 0.0]
+            }
+        };
+
         unsafe {
             context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            // Clear to transparent black (premultiplied 0,0,0,0) for Acrylic/Mica glass canvas.
-            context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0]);
+            context.ClearRenderTargetView(rtv, &clear_rgba);
         }
 
         let Some(img) = &self.active_image else {

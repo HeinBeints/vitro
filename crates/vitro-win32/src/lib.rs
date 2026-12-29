@@ -44,7 +44,7 @@ pub use register::{
 };
 pub use shell_actions::{
     copy_file_to_clipboard_hdrop, pick_save_as_path, print_file, resolve_export_format,
-    ExportFormat, SaveDialogSelection,
+    set_as_desktop_wallpaper, show_in_folder, ExportFormat, SaveDialogSelection,
 };
 pub use watcher::ActiveFileWatcher;
 pub use window::{
@@ -92,7 +92,7 @@ impl Default for WindowConfig {
             title: "Vitro".to_string(),
             width: 1280,
             height: 800,
-            backdrop: WindowBackdrop::Acrylic,
+            backdrop: WindowBackdrop::Solid,
             initially_hidden: true,
         }
     }

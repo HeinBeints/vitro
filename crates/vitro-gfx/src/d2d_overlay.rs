@@ -243,6 +243,9 @@ impl D2dOverlay {
         if let Some(drawer) = layout.inspector_drawer {
             self.draw_inspector_drawer(drawer, layout.inspector_opacity, state, layout, hovered);
         }
+        if let Some(menu) = layout.context_menu {
+            self.draw_context_menu(menu, layout.context_menu_opacity, state, layout, hovered);
+        }
 
         unsafe {
             self.ctx
@@ -323,27 +326,22 @@ impl D2dOverlay {
             let is_hover = hovered == Some(ctrl);
             if active || is_hover {
                 let fill = if is_close && is_hover {
-                    rgba(0.88, 0.22, 0.28, 0.80 * alpha)
+                    rgba(0.86, 0.22, 0.28, 0.80 * alpha)
                 } else if active {
-                    rgba(0.36, 0.78, 0.98, 0.28 * alpha)
+                    rgba(1.0, 1.0, 1.0, 0.18 * alpha)
                 } else {
-                    rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+                    rgba(1.0, 1.0, 1.0, 0.12 * alpha)
                 };
                 self.fill_rounded(rect, 7.0 * s, fill);
                 if active {
-                    self.stroke_rounded(
-                        rect,
-                        7.0 * s,
-                        rgba(0.45, 0.84, 1.0, 0.55 * alpha),
-                        1.0 * s,
-                    );
+                    self.stroke_rounded(rect, 7.0 * s, rgba(1.0, 1.0, 1.0, 0.36 * alpha), 1.0 * s);
                 }
             }
 
             let icon_col = if active {
-                rgba(0.62, 0.92, 1.0, 0.98 * alpha)
+                rgba(1.0, 1.0, 1.0, 0.98 * alpha)
             } else {
-                rgba(0.94, 0.96, 1.0, 0.90 * alpha)
+                rgba(0.86, 0.88, 0.91, 0.90 * alpha)
             };
             self.draw_top_icon(ctrl, rect, icon_col, s);
         }
@@ -426,35 +424,6 @@ impl D2dOverlay {
                     cy - 0.8 * s,
                     cx + 1.3 * s,
                     cy + 3.4 * s,
-                    stroke,
-                );
-            }
-            HudControl::RotateButton => {
-                // Clockwise 90° rotate icon
-                let arc = D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: cx,
-                        y: cy + 0.5 * s,
-                    },
-                    radiusX: 4.5 * s,
-                    radiusY: 4.5 * s,
-                };
-                unsafe {
-                    self.ctx.DrawEllipse(&arc, &self.brush, stroke, None);
-                }
-                // Arrowhead at top-right
-                self.draw_line(
-                    cx + 2.5 * s,
-                    cy - 4.8 * s,
-                    cx + 5.6 * s,
-                    cy - 2.6 * s,
-                    stroke,
-                );
-                self.draw_line(
-                    cx + 5.6 * s,
-                    cy - 2.6 * s,
-                    cx + 2.6 * s,
-                    cy - 1.0 * s,
                     stroke,
                 );
             }
@@ -547,7 +516,6 @@ impl D2dOverlay {
         let s = layout.dpi_scale;
         let buttons = [
             (HudControl::DeleteButton, true),
-            (HudControl::RotateButton, false),
             (HudControl::CopyButton, false),
             (HudControl::SaveExportButton, false),
             (HudControl::PrintButton, false),
@@ -591,16 +559,16 @@ impl D2dOverlay {
         let is_hover = hovered == Some(HudControl::SettingsButton);
         if active || is_hover {
             let fill = if active {
-                rgba(0.36, 0.78, 0.98, 0.28 * alpha)
+                rgba(1.0, 1.0, 1.0, 0.16 * alpha)
             } else {
-                rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+                rgba(1.0, 1.0, 1.0, 0.10 * alpha)
             };
             self.fill_rounded(pill, pill.h * 0.5, fill);
         }
         let col = if active {
-            rgba(0.62, 0.92, 1.0, 0.98 * alpha)
+            rgba(1.0, 1.0, 1.0, 0.98 * alpha)
         } else {
-            rgba(0.94, 0.96, 1.0, 0.92 * alpha)
+            rgba(0.86, 0.88, 0.91, 0.92 * alpha)
         };
         self.draw_top_icon(HudControl::SettingsButton, pill, col, s);
     }
@@ -623,7 +591,7 @@ impl D2dOverlay {
             "SETTINGS",
             &fmts.small,
             RectF::new(inner_x, pop.y + pad, inner_w - 54.0 * s, 20.0 * s),
-            rgba(0.68, 0.86, 1.0, 0.92 * alpha),
+            rgba(0.62, 0.65, 0.70, 0.92 * alpha),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         );
@@ -633,13 +601,13 @@ impl D2dOverlay {
             self.fill_rounded(
                 reset_rect,
                 6.0 * s,
-                rgba(1.0, 1.0, 1.0, if hover { 0.18 } else { 0.08 } * alpha),
+                rgba(1.0, 1.0, 1.0, if hover { 0.16 } else { 0.08 } * alpha),
             );
             self.draw_text(
                 "Reset",
                 &fmts.small,
                 reset_rect,
-                rgba(0.94, 0.96, 1.0, 0.90 * alpha),
+                rgba(0.92, 0.94, 0.96, 0.92 * alpha),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             );
@@ -651,7 +619,7 @@ impl D2dOverlay {
             "UI Scale",
             &fmts.body,
             RectF::new(inner_x, label_y, inner_w * 0.6, 18.0 * s),
-            rgba(0.92, 0.95, 1.0, 0.92 * alpha),
+            rgba(0.92, 0.94, 0.96, 0.94 * alpha),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         );
@@ -659,12 +627,12 @@ impl D2dOverlay {
             &format!("{scale_pct}%"),
             &fmts.mono,
             RectF::new(inner_x + inner_w * 0.5, label_y, inner_w * 0.5, 18.0 * s),
-            rgba(0.66, 0.90, 1.0, 0.96 * alpha),
+            rgba(0.86, 0.88, 0.92, 0.94 * alpha),
             DWRITE_TEXT_ALIGNMENT_TRAILING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         );
 
-        // Interactive frosted slider track + cyan fill + circular thumb
+        // Monochrome frosted slider track + white fill + circular thumb
         let track = layout.ui_scale_slider_track;
         let t = ((state.config.ui_scale - 0.75) / 1.0).clamp(0.0, 1.0);
         let bar_h = 4.0 * s;
@@ -672,23 +640,23 @@ impl D2dOverlay {
         self.fill_rounded(
             RectF::new(track.x, bar_y, track.w, bar_h),
             bar_h * 0.5,
-            rgba(1.0, 1.0, 1.0, 0.18 * alpha),
+            rgba(1.0, 1.0, 1.0, 0.16 * alpha),
         );
         let fill_w = (track.w * t).max(bar_h);
         self.fill_rounded(
             RectF::new(track.x, bar_y, fill_w, bar_h),
             bar_h * 0.5,
-            rgba(0.42, 0.84, 1.0, 0.85 * alpha),
+            rgba(0.92, 0.94, 0.96, 0.88 * alpha),
         );
         let thumb_x = track.x + track.w * t;
         let thumb_y = track.y + track.h * 0.5;
         let thumb_r = if hovered == Some(HudControl::UiScaleSlider) {
-            6.5 * s
+            6.2 * s
         } else {
-            5.5 * s
+            5.2 * s
         };
         unsafe {
-            self.brush.SetColor(&rgba(0.96, 0.98, 1.0, 0.98 * alpha));
+            self.brush.SetColor(&rgba(0.98, 0.98, 1.0, 0.98 * alpha));
             self.ctx.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: D2D_POINT_2F {
@@ -700,6 +668,267 @@ impl D2dOverlay {
                 },
                 &self.brush,
             );
+        }
+
+        // Divider + Warm Standby toggle row
+        let div_y = pop.y + pad + 74.0 * s;
+        unsafe {
+            self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+        }
+        self.draw_line(inner_x, div_y, inner_x + inner_w, div_y, 1.0);
+
+        if let Some(ws_rect) = layout.control_rect(HudControl::WarmStandbyToggle) {
+            let hover = hovered == Some(HudControl::WarmStandbyToggle);
+            if hover {
+                self.fill_rounded(ws_rect, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+            }
+            self.draw_text(
+                "Warm Standby",
+                &fmts.body,
+                RectF::new(
+                    ws_rect.x + 2.0 * s,
+                    ws_rect.y,
+                    ws_rect.w - 44.0 * s,
+                    ws_rect.h,
+                ),
+                rgba(0.92, 0.94, 0.96, 0.94 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+
+            // Monochrome pill toggle switch
+            let sw_w = 34.0 * s;
+            let sw_h = 18.0 * s;
+            let sw_x = ws_rect.right() - sw_w - 2.0 * s;
+            let sw_y = ws_rect.y + (ws_rect.h - sw_h) * 0.5;
+            let on = state.config.warm_standby;
+            let sw_rect = RectF::new(sw_x, sw_y, sw_w, sw_h);
+            self.fill_rounded(
+                sw_rect,
+                sw_h * 0.5,
+                if on {
+                    rgba(0.92, 0.94, 0.96, 0.90 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+                },
+            );
+            let knob_r = 6.2 * s;
+            let knob_cx = if on {
+                sw_rect.right() - sw_h * 0.5
+            } else {
+                sw_rect.x + sw_h * 0.5
+            };
+            let knob_cy = sw_rect.y + sw_h * 0.5;
+            unsafe {
+                self.brush.SetColor(&if on {
+                    rgba(0.06, 0.07, 0.09, 0.98 * alpha)
+                } else {
+                    rgba(0.86, 0.88, 0.91, 0.92 * alpha)
+                });
+                self.ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: knob_cx,
+                            y: knob_cy,
+                        },
+                        radiusX: knob_r,
+                        radiusY: knob_r,
+                    },
+                    &self.brush,
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Right-Click Frosted Context Menu (Zoom, View Transforms, OS Actions)
+    // -----------------------------------------------------------------------
+    fn draw_context_menu(
+        &self,
+        menu: RectF,
+        alpha: f32,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
+        let pad = 10.0 * s;
+        let ix = menu.x + pad;
+        let iw = (menu.w - 2.0 * pad).max(40.0 * s);
+        let fmts = self.formats.as_ref().unwrap();
+
+        // 1. Zoom header + live % reset + log-scale zoom slider
+        let mut y = menu.y + pad;
+        self.draw_text(
+            "ZOOM",
+            &fmts.small,
+            RectF::new(ix, y, iw - 60.0 * s, 18.0 * s),
+            rgba(0.60, 0.63, 0.68, 0.90 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+        if let Some(zr) = layout.control_rect(HudControl::CtxZoomReset) {
+            if hovered == Some(HudControl::CtxZoomReset) {
+                self.fill_rounded(zr, 5.0 * s, rgba(1.0, 1.0, 1.0, 0.12 * alpha));
+            }
+            let zlabel = format!("{:.0}%", state.camera.zoom_percent());
+            self.draw_text(
+                &zlabel,
+                &fmts.mono,
+                zr,
+                rgba(0.92, 0.94, 0.96, 0.94 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        let track = layout.ctx_zoom_slider_track;
+        let zoom = state.camera.zoom().clamp(0.1, 8.0);
+        let zt = ((zoom / 0.1).ln() / (8.0f32 / 0.1).ln()).clamp(0.0, 1.0);
+        let bar_h = 4.0 * s;
+        let bar_y = track.y + (track.h - bar_h) * 0.5;
+        self.fill_rounded(
+            RectF::new(track.x, bar_y, track.w, bar_h),
+            bar_h * 0.5,
+            rgba(1.0, 1.0, 1.0, 0.15 * alpha),
+        );
+        self.fill_rounded(
+            RectF::new(track.x, bar_y, (track.w * zt).max(bar_h), bar_h),
+            bar_h * 0.5,
+            rgba(0.92, 0.94, 0.96, 0.88 * alpha),
+        );
+        unsafe {
+            self.brush.SetColor(&rgba(0.98, 0.98, 1.0, 0.98 * alpha));
+            self.ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: track.x + track.w * zt,
+                        y: track.y + track.h * 0.5,
+                    },
+                    radiusX: if hovered == Some(HudControl::CtxZoomSlider) {
+                        6.0 * s
+                    } else {
+                        5.0 * s
+                    },
+                    radiusY: if hovered == Some(HudControl::CtxZoomSlider) {
+                        6.0 * s
+                    } else {
+                        5.0 * s
+                    },
+                },
+                &self.brush,
+            );
+        }
+        y += 44.0 * s;
+
+        // Divider + VIEW section
+        unsafe {
+            self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+        }
+        self.draw_line(ix, y, ix + iw, y, 1.0);
+        y += 4.0 * s;
+
+        self.draw_text(
+            "VIEW",
+            &fmts.small,
+            RectF::new(ix, y, iw, 16.0 * s),
+            rgba(0.60, 0.63, 0.68, 0.90 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+
+        let view_btns = [
+            (HudControl::CtxRotateCcw90, "↺  90° CCW"),
+            (HudControl::CtxRotateCw90, "↻  90° CW"),
+            (HudControl::CtxRotate180, "↻  Rotate 180°"),
+            (HudControl::CtxFlipH, "⇄  Flip H"),
+            (HudControl::CtxFlipV, "⇅  Flip V"),
+        ];
+        for (ctrl, label) in view_btns {
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let is_hover = hovered == Some(ctrl);
+            self.fill_rounded(
+                rect,
+                6.0 * s,
+                rgba(1.0, 1.0, 1.0, if is_hover { 0.16 } else { 0.06 } * alpha),
+            );
+            self.draw_text(
+                label,
+                &fmts.small,
+                rect,
+                rgba(0.93, 0.95, 0.97, 0.94 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        // Divider above OS actions
+        if let Some(copy_r) = layout.control_rect(HudControl::CtxCopy) {
+            let div_y = copy_r.y - 6.0 * s;
+            unsafe {
+                self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+            }
+            self.draw_line(ix, div_y, ix + iw, div_y, 1.0);
+        }
+
+        // Divider above Delete
+        if let Some(del_r) = layout.control_rect(HudControl::CtxDelete) {
+            let div_y = del_r.y - 5.0 * s;
+            unsafe {
+                self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+            }
+            self.draw_line(ix, div_y, ix + iw, div_y, 1.0);
+        }
+
+        let rows = [
+            (HudControl::CtxCopy, "Copy", "Ctrl+C", false),
+            (HudControl::CtxShowInFolder, "Show in Folder", "", false),
+            (
+                HudControl::CtxSetWallpaper,
+                "Set as Desktop Wallpaper",
+                "",
+                false,
+            ),
+            (HudControl::CtxDelete, "Delete", "Del", true),
+        ];
+        for (ctrl, label, shortcut, is_destructive) in rows {
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let is_hover = hovered == Some(ctrl);
+            if is_hover {
+                let bg = if is_destructive {
+                    rgba(0.88, 0.24, 0.30, 0.30 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.12 * alpha)
+                };
+                self.fill_rounded(rect, 6.0 * s, bg);
+            }
+            let fg = if is_destructive && is_hover {
+                rgba(1.0, 0.72, 0.74, 0.98 * alpha)
+            } else {
+                rgba(0.93, 0.95, 0.97, 0.94 * alpha)
+            };
+            self.draw_text(
+                label,
+                &fmts.body,
+                RectF::new(rect.x + 8.0 * s, rect.y, rect.w - 50.0 * s, rect.h),
+                fg,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            if !shortcut.is_empty() {
+                self.draw_text(
+                    shortcut,
+                    &fmts.small,
+                    RectF::new(rect.x, rect.y, rect.w - 8.0 * s, rect.h),
+                    rgba(0.58, 0.61, 0.66, 0.85 * alpha),
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                );
+            }
         }
     }
 
@@ -782,16 +1011,16 @@ impl D2dOverlay {
             let is_hover = hovered == Some(HudControl::InspectorButton);
             if active || is_hover {
                 let fill = if active {
-                    rgba(0.36, 0.78, 0.98, 0.28 * alpha)
+                    rgba(1.0, 1.0, 1.0, 0.18 * alpha)
                 } else {
-                    rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+                    rgba(1.0, 1.0, 1.0, 0.12 * alpha)
                 };
                 self.fill_rounded(rect, 5.0 * s, fill);
             }
             let col = if active {
-                rgba(0.62, 0.92, 1.0, 0.98 * alpha)
+                rgba(1.0, 1.0, 1.0, 0.98 * alpha)
             } else {
-                rgba(0.90, 0.94, 1.0, 0.88 * alpha)
+                rgba(0.86, 0.88, 0.91, 0.88 * alpha)
             };
             self.draw_top_icon(HudControl::InspectorButton, rect, col, s);
         }
@@ -908,7 +1137,7 @@ impl D2dOverlay {
             "GPU INSPECTOR",
             &fmts.small,
             RectF::new(inner_x, drawer.y + pad, inner_w - 60.0 * s, 22.0 * s),
-            rgba(0.68, 0.86, 1.0, 0.92 * alpha),
+            rgba(0.62, 0.65, 0.70, 0.92 * alpha),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         );

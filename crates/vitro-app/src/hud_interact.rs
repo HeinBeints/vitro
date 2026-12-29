@@ -14,6 +14,7 @@ pub enum ActiveSlider {
     Ev,
     Gamma,
     UiScale,
+    ContextZoom,
 }
 
 /// Side effect handled directly by the windowing/OS shell rather than [`AppController`].
@@ -53,12 +54,16 @@ pub fn cursor_for_hud_control(control: Option<HudControl>, dragging_canvas: bool
             HudControl::TopBarBackground
             | HudControl::ActionPillBackground
             | HudControl::SettingsPopoverBackground
+            | HudControl::ContextMenuBackground
             | HudControl::BottomBarBackground
             | HudControl::InspectorDrawerBackground,
         ) => CursorShape::Arrow,
-        Some(HudControl::EvSlider | HudControl::GammaSlider | HudControl::UiScaleSlider) => {
-            CursorShape::ResizeHorizontal
-        }
+        Some(
+            HudControl::EvSlider
+            | HudControl::GammaSlider
+            | HudControl::UiScaleSlider
+            | HudControl::CtxZoomSlider,
+        ) => CursorShape::ResizeHorizontal,
         Some(_) => CursorShape::Hand,
     }
 }
@@ -111,6 +116,17 @@ pub fn apply_slider_value(
             };
             controller.state.config.ui_scale = snapped.clamp(0.75, 1.75);
         }
+        ActiveSlider::ContextZoom => {
+            // Smooth log-scale zoom slider from 10% (0.1) to 800% (8.0)
+            let target_zoom = 0.1_f32 * (8.0_f32 / 0.1_f32).powf(t);
+            let cur_zoom = controller.state.camera.zoom().max(0.01);
+            let factor = target_zoom / cur_zoom;
+            let center = controller.state.viewport.center();
+            controller
+                .state
+                .camera
+                .zoom_by_at(factor, center, controller.state.viewport);
+        }
     }
     cmds.push(AppCommand::RequestRedraw);
     cmds
@@ -126,9 +142,11 @@ pub fn handle_hud_click(
         HudControl::TopBarBackground => (Vec::new(), None, HudWindowEffect::StartSystemMove),
         HudControl::ActionPillBackground
         | HudControl::SettingsPopoverBackground
+        | HudControl::ContextMenuBackground
         | HudControl::BottomBarBackground
         | HudControl::InspectorDrawerBackground => (Vec::new(), None, HudWindowEffect::None),
         HudControl::SettingsButton => {
+            controller.state.hud.context_menu_open = false;
             controller.state.hud.settings_open = !controller.state.hud.settings_open;
             (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
         }
@@ -145,13 +163,93 @@ pub fn handle_hud_click(
                 .show_toast("UI Scale reset to 100%", ToastKind::Info);
             (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
         }
-        HudControl::DeleteButton => (
-            controller.dispatch_action(Action::DeleteToRecycleBin),
+        HudControl::WarmStandbyToggle => {
+            let next = !controller.state.config.warm_standby;
+            controller.state.config.warm_standby = next;
+            let _ = controller.state.config.save_to_default_path();
+            (
+                vec![AppCommand::SetWarmStandby(next), AppCommand::RequestRedraw],
+                None,
+                HudWindowEffect::None,
+            )
+        }
+        HudControl::CtxZoomSlider => {
+            let cmds = apply_slider_value(controller, ActiveSlider::ContextZoom, hit.slider_t);
+            (cmds, Some(ActiveSlider::ContextZoom), HudWindowEffect::None)
+        }
+        HudControl::CtxZoomReset => (
+            controller.dispatch_action(Action::FitToViewport),
             None,
             HudWindowEffect::None,
         ),
-        HudControl::RotateButton => (
-            controller.dispatch_action(Action::RotateCw90),
+        HudControl::CtxRotateCcw90 => (
+            vec![
+                AppCommand::RotateActiveImageCcw90,
+                AppCommand::RequestRedraw,
+            ],
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::CtxRotateCw90 => (
+            vec![AppCommand::RotateActiveImageCw90, AppCommand::RequestRedraw],
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::CtxRotate180 => (
+            vec![AppCommand::RotateActiveImage180, AppCommand::RequestRedraw],
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::CtxFlipH => (
+            vec![
+                AppCommand::FlipActiveImageHorizontal,
+                AppCommand::RequestRedraw,
+            ],
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::CtxFlipV => (
+            vec![
+                AppCommand::FlipActiveImageVertical,
+                AppCommand::RequestRedraw,
+            ],
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::CtxCopy => {
+            controller.state.hud.context_menu_open = false;
+            (
+                controller.dispatch_action(Action::CopyImage),
+                None,
+                HudWindowEffect::None,
+            )
+        }
+        HudControl::CtxShowInFolder => {
+            controller.state.hud.context_menu_open = false;
+            (
+                vec![AppCommand::ShowInFolder, AppCommand::RequestRedraw],
+                None,
+                HudWindowEffect::None,
+            )
+        }
+        HudControl::CtxSetWallpaper => {
+            controller.state.hud.context_menu_open = false;
+            (
+                vec![AppCommand::SetAsDesktopWallpaper, AppCommand::RequestRedraw],
+                None,
+                HudWindowEffect::None,
+            )
+        }
+        HudControl::CtxDelete => {
+            controller.state.hud.context_menu_open = false;
+            (
+                controller.dispatch_action(Action::DeleteToRecycleBin),
+                None,
+                HudWindowEffect::None,
+            )
+        }
+        HudControl::DeleteButton => (
+            controller.dispatch_action(Action::DeleteToRecycleBin),
             None,
             HudWindowEffect::None,
         ),

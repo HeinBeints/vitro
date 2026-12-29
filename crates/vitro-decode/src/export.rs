@@ -39,40 +39,63 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
-/// Rotates an uncompressed [`DecodedImage`] 90° clockwise in-place (returning a new image).
+/// View-only geometric transform applied to the in-memory rendered image (never modifies the file on disk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewTransform {
+    RotateCw90,
+    RotateCcw90,
+    Rotate180,
+    FlipHorizontal,
+    FlipVertical,
+}
+
+/// Applies a view-only rotation or flip to an uncompressed [`DecodedImage`] in memory.
 ///
 /// Returns `Err` for block-compressed BC1–BC7 textures which stay compressed in VRAM.
-pub fn rotate_decoded_cw90(img: &DecodedImage) -> Result<DecodedImage, DecodeError> {
+pub fn transform_decoded_view(
+    img: &DecodedImage,
+    transform: ViewTransform,
+) -> Result<DecodedImage, DecodeError> {
     if img.format.is_block_compressed() {
         return Err(DecodeError::UnsupportedFormat(
-            "90° rotation is not supported on block-compressed BC1–BC7 textures".into(),
+            "View transforms are not supported on block-compressed BC1–BC7 textures".into(),
         ));
     }
 
     let bpp = img.format.bytes_per_block() as usize;
-    let mut rotated_mips = Vec::with_capacity(img.mips.len());
+    let mut out_mips = Vec::with_capacity(img.mips.len());
 
     for mip in &img.mips {
         let w = mip.width as usize;
         let h = mip.height as usize;
-        let out_w = h;
-        let out_h = w;
+        let (out_w, out_h) = match transform {
+            ViewTransform::RotateCw90 | ViewTransform::RotateCcw90 => (h, w),
+            ViewTransform::Rotate180
+            | ViewTransform::FlipHorizontal
+            | ViewTransform::FlipVertical => (w, h),
+        };
         let out_pitch = out_w * bpp;
         let mut out = vec![0u8; out_pitch * out_h];
 
         for y in 0..h {
             let src_row_off = y * (mip.row_pitch as usize);
-            let dst_x = h - 1 - y;
             for x in 0..w {
+                let (dst_x, dst_y) = match transform {
+                    ViewTransform::RotateCw90 => (h - 1 - y, x),
+                    ViewTransform::RotateCcw90 => (y, w - 1 - x),
+                    ViewTransform::Rotate180 => (w - 1 - x, h - 1 - y),
+                    ViewTransform::FlipHorizontal => (w - 1 - x, y),
+                    ViewTransform::FlipVertical => (x, h - 1 - y),
+                };
                 let src_off = src_row_off + x * bpp;
-                let dst_off = x * out_pitch + dst_x * bpp;
+                let dst_off = dst_y * out_pitch + dst_x * bpp;
                 if src_off + bpp <= mip.data.len() && dst_off + bpp <= out.len() {
                     out[dst_off..dst_off + bpp].copy_from_slice(&mip.data[src_off..src_off + bpp]);
                 }
             }
         }
 
-        rotated_mips.push(MipLevel {
+        out_mips.push(MipLevel {
             width: out_w as u32,
             height: out_h as u32,
             row_pitch: out_pitch as u32,
@@ -81,11 +104,21 @@ pub fn rotate_decoded_cw90(img: &DecodedImage) -> Result<DecodedImage, DecodeErr
     }
 
     let mut out_img = img.clone();
-    out_img.width = img.height;
-    out_img.height = img.width;
-    out_img.mips = rotated_mips;
+    if matches!(
+        transform,
+        ViewTransform::RotateCw90 | ViewTransform::RotateCcw90
+    ) {
+        out_img.width = img.height;
+        out_img.height = img.width;
+    }
+    out_img.mips = out_mips;
     out_img.animation = None;
     Ok(out_img)
+}
+
+/// Rotates an uncompressed [`DecodedImage`] 90° clockwise in memory.
+pub fn rotate_decoded_cw90(img: &DecodedImage) -> Result<DecodedImage, DecodeError> {
+    transform_decoded_view(img, ViewTransform::RotateCw90)
 }
 
 /// Converts a [`DecodedImage`]'s mip 0 into tightly-packed 8-bit sRGB `RGBA8` pixels for export.

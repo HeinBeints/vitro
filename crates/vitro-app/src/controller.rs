@@ -111,7 +111,10 @@ impl AppController {
                 cmds.push(AppCommand::RequestRedraw);
             }
             Action::DismissOrClose => {
-                if self.state.hud.settings_open {
+                if self.state.hud.context_menu_open {
+                    self.state.hud.context_menu_open = false;
+                    cmds.push(AppCommand::RequestRedraw);
+                } else if self.state.hud.settings_open {
                     self.state.hud.settings_open = false;
                     cmds.push(AppCommand::RequestRedraw);
                 } else if self.state.inspector.open {

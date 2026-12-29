@@ -122,8 +122,8 @@ fn phase0_lazy_isolation_and_sdr_scaling() {
     );
 
     let frame = renderer.readback_rgba8().expect("readback");
-    // Outside 128x128 centered image -> pure transparent for Win11 Acrylic/Mica
-    assert_eq!(pixel_at(&frame, 256, 8, 8), [0, 0, 0, 0]);
+    // Outside 128x128 centered image -> default Antigravity dark charcoal backdrop (#141518)
+    assert_eq!(pixel_at(&frame, 256, 8, 8), [20, 21, 24, 255]);
     // Inside image -> exact sRGB roundtrip
     let center = pixel_at(&frame, 256, 128, 128);
     assert!((center[0] as i32 - 200).abs() <= 2, "center={center:?}");
@@ -939,7 +939,7 @@ fn clear_image_drops_vram_and_renders_blank_canvas() {
     let after = pixel_at(&renderer.readback_rgba8().unwrap(), 64, 32, 32);
     assert_eq!(
         after,
-        [0, 0, 0, 0],
-        "cleared canvas must render pure transparent glass"
+        [20, 21, 24, 255],
+        "cleared canvas must render clean dark charcoal backdrop"
     );
 }

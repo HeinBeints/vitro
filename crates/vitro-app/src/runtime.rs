@@ -19,16 +19,17 @@ use vitro_core::{
     VitroConfig, WindowBackdrop, WindowMode,
 };
 use vitro_decode::{
-    export_jpeg, export_png, export_webp, rotate_decoded_cw90, DecodePool, DecodePoolEvent,
-    HybridDecoder, ImageDecoder, PrefetchConfig,
+    export_jpeg, export_png, export_webp, transform_decoded_view, DecodePool, DecodePoolEvent,
+    HybridDecoder, ImageDecoder, PrefetchConfig, ViewTransform,
 };
 use vitro_gfx::{D3D11Renderer, HudLayout, RendererBackend, RendererConfig, VitroRenderer};
 use vitro_trace::{mark_phase, record_frame_us, startup_report, FrameTimer, StartupPhase};
 use vitro_win32::{
     copy_decoded_image, copy_file_to_clipboard_hdrop, copy_text, default_pipe_name,
     enable_per_monitor_dpi_v2, paste_image, pick_save_as_path, print_file, register_current_exe,
-    try_send_open_request, ActiveFileWatcher, ClipboardContent, ExportFormat, IpcOpenRequest,
-    IpcServer, MouseButton, VitroWindow, WaitOutcome, WindowConfig, WindowEvent, WindowWaker,
+    set_as_desktop_wallpaper, show_in_folder, try_send_open_request, ActiveFileWatcher,
+    ClipboardContent, ExportFormat, IpcOpenRequest, IpcServer, MouseButton, VitroWindow,
+    WaitOutcome, WindowConfig, WindowEvent, WindowWaker,
 };
 
 use crate::cli::CliArgs;
@@ -269,7 +270,7 @@ fn hydrate_and_run_loop(
 
     // Optional Warm Standby IPC listener if enabled via `vitro.toml` (`warm_standby = true`)
     let mut owned_ipc_server = None;
-    let ipc_rx: Option<Receiver<IpcOpenRequest>> = if let Some(rx) = daemon_ipc_rx {
+    let mut ipc_rx: Option<Receiver<IpcOpenRequest>> = if let Some(rx) = daemon_ipc_rx {
         Some(rx)
     } else if controller.state.config.warm_standby && !args.trace_exit {
         let (tx, rx) = unbounded::<IpcOpenRequest>();
@@ -316,6 +317,8 @@ fn hydrate_and_run_loop(
             &file_worker,
             &event_tx,
             &mut active_watcher,
+            &mut owned_ipc_server,
+            &mut ipc_rx,
             waker,
         );
     }
@@ -414,6 +417,9 @@ fn hydrate_and_run_loop(
                             ActiveSlider::Ev => renderer.hud_layout().ev_slider_track,
                             ActiveSlider::Gamma => renderer.hud_layout().gamma_slider_track,
                             ActiveSlider::UiScale => renderer.hud_layout().ui_scale_slider_track,
+                            ActiveSlider::ContextZoom => {
+                                renderer.hud_layout().ctx_zoom_slider_track
+                            }
                         };
                         let t = track.normalized_x(x);
                         cmds.extend(apply_slider_value(&mut controller, slider, t));
@@ -497,6 +503,9 @@ fn hydrate_and_run_loop(
                                 if controller.state.hud.settings_open {
                                     controller.state.hud.settings_open = false;
                                 }
+                                if controller.state.hud.context_menu_open {
+                                    controller.state.hud.context_menu_open = false;
+                                }
                                 dragging_canvas = true;
                                 last_drag_pos = [x, y];
                                 controller.state.camera.begin_drag();
@@ -515,6 +524,13 @@ fn hydrate_and_run_loop(
                             }
                             active_slider = None;
                         }
+                    }
+                    MouseButton::Right if pressed => {
+                        controller.state.hud.settings_open = false;
+                        controller.state.hud.context_menu_pos = [x, y];
+                        controller.state.hud.context_menu_open = true;
+                        controller.state.hud.on_pointer_activity();
+                        needs_redraw = true;
                     }
                     MouseButton::Back if pressed => {
                         cmds.extend(controller.dispatch_action(Action::PrevImage));
@@ -584,6 +600,8 @@ fn hydrate_and_run_loop(
                 &file_worker,
                 &event_tx,
                 &mut active_watcher,
+                &mut owned_ipc_server,
+                &mut ipc_rx,
                 waker,
             ) {
                 if is_daemon {
@@ -645,6 +663,8 @@ fn hydrate_and_run_loop(
                     &file_worker,
                     &event_tx,
                     &mut active_watcher,
+                    &mut owned_ipc_server,
+                    &mut ipc_rx,
                     waker,
                 ) {
                     running = false;
@@ -665,6 +685,8 @@ fn hydrate_and_run_loop(
                 &file_worker,
                 &event_tx,
                 &mut active_watcher,
+                &mut owned_ipc_server,
+                &mut ipc_rx,
                 waker,
             ) {
                 running = false;
@@ -673,141 +695,147 @@ fn hydrate_and_run_loop(
         }
 
         // 4. Drain Warm Standby IPC open requests (<5 ms warm open!)
+        let mut pending_ipc = Vec::new();
         if let Some(ref rx) = ipc_rx {
             while let Ok(req) = rx.try_recv() {
-                if req.trace_startup {
-                    vitro_trace::global().reset();
-                    if req.client_qpc_ticks > 0 {
-                        vitro_trace::global()
-                            .mark_phase_at(StartupPhase::T0MainEntry, req.client_qpc_ticks);
-                    } else {
-                        mark_phase(StartupPhase::T0MainEntry);
-                    }
-                    mark_phase(StartupPhase::T1WindowReady);
-                    mark_phase(StartupPhase::T2GpuReady);
-                }
-
-                let gen = controller.state.folder.set_single_active(req.path.clone());
-                decode_pool.cancel_stale(gen);
-
-                if !window_visible {
-                    // Avoid stalling up to 16.7 ms on 60 Hz VSync when revealing Warm Standby.
-                    renderer.request_immediate_present();
-                }
-
-                let req_stamp = file_disk_stamp(&req.path);
-                let vram_hit = req_stamp.is_some()
-                    && warm_vram_stamp == req_stamp
-                    && renderer.has_active_image()
-                    && controller
-                        .current_image
-                        .as_ref()
-                        .and_then(|img| img.source_path.as_deref())
-                        == Some(req.path.as_path());
-
-                let mut load_succeeded = false;
-                if vram_hit {
-                    // Already decoded & resident in VRAM and unchanged on disk (0.0 ms decode/upload!)
-                    mark_phase(StartupPhase::T3DecodeReady);
-                    controller
-                        .state
-                        .camera
-                        .fit_to_viewport(controller.state.viewport, true);
-                    controller.state.hud.on_pointer_activity();
-                    if controller.state.config.auto_open_inspector_for_pro_formats
-                        && controller
-                            .state
-                            .active_image
-                            .as_ref()
-                            .is_some_and(|m| m.container.is_inspector_format())
-                    {
-                        controller.state.inspector.open_drawer();
-                    }
-                    load_succeeded = true;
-                } else {
-                    // Check DecodePool ring-buffer cache first before hitting disk synchronously.
-                    let decoded_result: Result<DecodedImage, String> =
-                        if let Some(cached) = decode_pool.get_cached(&req.path) {
-                            Ok((*cached).clone())
-                        } else {
-                            HybridDecoder::new()
-                                .decode_file(&req.path, false)
-                                .map_err(|e| e.to_string())
-                        };
-
-                    match decoded_result {
-                        Ok(img) => {
-                            mark_phase(StartupPhase::T3DecodeReady);
-                            if let Some(name) = req.path.file_name().and_then(|n| n.to_str()) {
-                                window.set_title(&format!("{name} — Vitro"));
-                            }
-                            controller.state.on_image_loaded(&img, true);
-                            match renderer.upload_image(&img) {
-                                Ok(()) => {
-                                    warm_vram_stamp = req_stamp;
-                                    controller.current_image = Some(img);
-                                    load_succeeded = true;
-                                }
-                                Err(e) => {
-                                    warm_vram_stamp = None;
-                                    controller.state.hud.show_toast(
-                                        format!("GPU upload failed: {e}"),
-                                        ToastKind::Error,
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            mark_phase(StartupPhase::T3DecodeReady);
-                            let name = req
-                                .path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("image");
-                            controller.state.hud.show_toast(
-                                format!("Failed to load {name}: {err}"),
-                                ToastKind::Error,
-                            );
-                        }
-                    }
-                }
-
-                // Present BEFORE showing the window so reveal has zero white flash & hits Present(0,0).
-                let _ = renderer.render_frame(&controller.state);
-                *shared_layout.borrow_mut() = renderer.hud_layout().clone();
-                mark_phase(StartupPhase::T4FirstPresent);
-
-                if !window_visible {
-                    window.show();
-                    window_visible = true;
-                }
-
-                // Hydrate lazy Option 2 Inspector (EXIF + GPU Histogram) when auto-opened on pro formats.
-                if load_succeeded && controller.state.inspector.open {
-                    let insp_cmds = controller.request_inspector_hydration();
-                    execute_commands(
-                        insp_cmds,
-                        &window,
-                        &mut renderer,
-                        &mut controller,
-                        &decode_pool,
-                        &file_worker,
-                        &event_tx,
-                        &mut active_watcher,
-                        waker,
-                    );
-                }
-
-                start_or_update_watcher(&mut active_watcher, req.path.clone(), &event_tx, waker);
-                file_worker.send(FileWorkerTask::ScanFolder {
-                    active_file: req.path,
-                });
-                if req.trace_startup {
-                    mark_phase(StartupPhase::T5Phase1Ready);
-                    emit_startup_trace(args.trace_json);
-                }
-                needs_redraw = true;
+                pending_ipc.push(req);
             }
+        }
+        for req in pending_ipc {
+            if req.trace_startup {
+                vitro_trace::global().reset();
+                if req.client_qpc_ticks > 0 {
+                    vitro_trace::global()
+                        .mark_phase_at(StartupPhase::T0MainEntry, req.client_qpc_ticks);
+                } else {
+                    mark_phase(StartupPhase::T0MainEntry);
+                }
+                mark_phase(StartupPhase::T1WindowReady);
+                mark_phase(StartupPhase::T2GpuReady);
+            }
+
+            let gen = controller.state.folder.set_single_active(req.path.clone());
+            decode_pool.cancel_stale(gen);
+
+            if !window_visible {
+                // Avoid stalling up to 16.7 ms on 60 Hz VSync when revealing Warm Standby.
+                renderer.request_immediate_present();
+            }
+
+            let req_stamp = file_disk_stamp(&req.path);
+            let vram_hit = req_stamp.is_some()
+                && warm_vram_stamp == req_stamp
+                && renderer.has_active_image()
+                && controller
+                    .current_image
+                    .as_ref()
+                    .and_then(|img| img.source_path.as_deref())
+                    == Some(req.path.as_path());
+
+            let mut load_succeeded = false;
+            if vram_hit {
+                // Already decoded & resident in VRAM and unchanged on disk (0.0 ms decode/upload!)
+                mark_phase(StartupPhase::T3DecodeReady);
+                controller
+                    .state
+                    .camera
+                    .fit_to_viewport(controller.state.viewport, true);
+                controller.state.hud.on_pointer_activity();
+                if controller.state.config.auto_open_inspector_for_pro_formats
+                    && controller
+                        .state
+                        .active_image
+                        .as_ref()
+                        .is_some_and(|m| m.container.is_inspector_format())
+                {
+                    controller.state.inspector.open_drawer();
+                }
+                load_succeeded = true;
+            } else {
+                // Check DecodePool ring-buffer cache first before hitting disk synchronously.
+                let decoded_result: Result<DecodedImage, String> =
+                    if let Some(cached) = decode_pool.get_cached(&req.path) {
+                        Ok((*cached).clone())
+                    } else {
+                        HybridDecoder::new()
+                            .decode_file(&req.path, false)
+                            .map_err(|e| e.to_string())
+                    };
+
+                match decoded_result {
+                    Ok(img) => {
+                        mark_phase(StartupPhase::T3DecodeReady);
+                        if let Some(name) = req.path.file_name().and_then(|n| n.to_str()) {
+                            window.set_title(&format!("{name} — Vitro"));
+                        }
+                        controller.state.on_image_loaded(&img, true);
+                        match renderer.upload_image(&img) {
+                            Ok(()) => {
+                                warm_vram_stamp = req_stamp;
+                                controller.current_image = Some(img);
+                                load_succeeded = true;
+                            }
+                            Err(e) => {
+                                warm_vram_stamp = None;
+                                controller.state.hud.show_toast(
+                                    format!("GPU upload failed: {e}"),
+                                    ToastKind::Error,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        mark_phase(StartupPhase::T3DecodeReady);
+                        let name = req
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image");
+                        controller
+                            .state
+                            .hud
+                            .show_toast(format!("Failed to load {name}: {err}"), ToastKind::Error);
+                    }
+                }
+            }
+
+            // Present BEFORE showing the window so reveal has zero white flash & hits Present(0,0).
+            let _ = renderer.render_frame(&controller.state);
+            *shared_layout.borrow_mut() = renderer.hud_layout().clone();
+            mark_phase(StartupPhase::T4FirstPresent);
+
+            if !window_visible {
+                window.show();
+                window_visible = true;
+            }
+
+            // Hydrate lazy Option 2 Inspector (EXIF + GPU Histogram) when auto-opened on pro formats.
+            if load_succeeded && controller.state.inspector.open {
+                let insp_cmds = controller.request_inspector_hydration();
+                execute_commands(
+                    insp_cmds,
+                    &window,
+                    &mut renderer,
+                    &mut controller,
+                    &decode_pool,
+                    &file_worker,
+                    &event_tx,
+                    &mut active_watcher,
+                    &mut owned_ipc_server,
+                    &mut ipc_rx,
+                    waker,
+                );
+            }
+
+            start_or_update_watcher(&mut active_watcher, req.path.clone(), &event_tx, waker);
+            file_worker.send(FileWorkerTask::ScanFolder {
+                active_file: req.path,
+            });
+            if req.trace_startup {
+                mark_phase(StartupPhase::T5Phase1Ready);
+                emit_startup_trace(args.trace_json);
+            }
+            needs_redraw = true;
         }
         if !renderer.has_active_image() {
             warm_vram_stamp = None;
@@ -892,6 +920,8 @@ fn execute_commands(
     file_worker: &FileWorker,
     event_tx: &Sender<AppEvent>,
     active_watcher: &mut Option<(PathBuf, ActiveFileWatcher)>,
+    owned_ipc_server: &mut Option<IpcServer>,
+    ipc_rx: &mut Option<Receiver<IpcOpenRequest>>,
     waker: WindowWaker,
 ) -> bool {
     let mut close_requested = false;
@@ -1031,37 +1061,122 @@ fn execute_commands(
                 }
             },
             AppCommand::RotateActiveImageCw90 => {
-                if let Some(ref img) = controller.current_image {
-                    match rotate_decoded_cw90(img) {
-                        Ok(rotated) => {
-                            if let Err(e) = renderer.upload_image(&rotated) {
-                                controller.state.hud.show_toast(
-                                    format!("GPU upload failed: {e}"),
-                                    ToastKind::Error,
-                                );
-                            } else {
-                                let meta = vitro_core::ActiveImageMeta::from_decoded(&rotated);
-                                controller.state.camera.set_image_size(
-                                    rotated.width,
-                                    rotated.height,
-                                    controller.state.viewport,
-                                    false,
-                                );
-                                controller.state.active_image = Some(meta);
-                                controller.current_image = Some(rotated);
+                apply_view_transform(
+                    controller,
+                    renderer,
+                    ViewTransform::RotateCw90,
+                    "Rotated 90° CW",
+                );
+            }
+            AppCommand::RotateActiveImageCcw90 => {
+                apply_view_transform(
+                    controller,
+                    renderer,
+                    ViewTransform::RotateCcw90,
+                    "Rotated 90° CCW",
+                );
+            }
+            AppCommand::RotateActiveImage180 => {
+                apply_view_transform(
+                    controller,
+                    renderer,
+                    ViewTransform::Rotate180,
+                    "Rotated 180°",
+                );
+            }
+            AppCommand::FlipActiveImageHorizontal => {
+                apply_view_transform(
+                    controller,
+                    renderer,
+                    ViewTransform::FlipHorizontal,
+                    "Flipped Horizontal",
+                );
+            }
+            AppCommand::FlipActiveImageVertical => {
+                apply_view_transform(
+                    controller,
+                    renderer,
+                    ViewTransform::FlipVertical,
+                    "Flipped Vertical",
+                );
+            }
+            AppCommand::ShowInFolder => {
+                if let Some(path) = controller
+                    .state
+                    .active_image
+                    .as_ref()
+                    .and_then(|m| m.source_path.as_deref())
+                {
+                    if let Err(e) = show_in_folder(path) {
+                        controller
+                            .state
+                            .hud
+                            .show_toast(format!("Show in folder failed: {e}"), ToastKind::Error);
+                    }
+                } else {
+                    controller
+                        .state
+                        .hud
+                        .show_toast("Image is not saved on disk", ToastKind::Warning);
+                }
+            }
+            AppCommand::SetAsDesktopWallpaper => {
+                if let Some(path) = controller
+                    .state
+                    .active_image
+                    .as_ref()
+                    .and_then(|m| m.source_path.as_deref())
+                {
+                    match set_as_desktop_wallpaper(path) {
+                        Ok(()) => controller
+                            .state
+                            .hud
+                            .show_toast("Set as desktop wallpaper", ToastKind::Success),
+                        Err(e) => controller
+                            .state
+                            .hud
+                            .show_toast(format!("Wallpaper failed: {e}"), ToastKind::Error),
+                    }
+                } else {
+                    controller
+                        .state
+                        .hud
+                        .show_toast("Save image first to set wallpaper", ToastKind::Warning);
+                }
+            }
+            AppCommand::SetWarmStandby(enabled) => {
+                if enabled {
+                    if owned_ipc_server.is_none() {
+                        let (tx, rx) = unbounded::<IpcOpenRequest>();
+                        match IpcServer::start(default_pipe_name(), tx, Some(waker)) {
+                            Ok(srv) => {
+                                *owned_ipc_server = Some(srv);
+                                *ipc_rx = Some(rx);
                                 controller
                                     .state
                                     .hud
-                                    .show_toast("Rotated 90°", ToastKind::Info);
+                                    .show_toast("Warm Standby enabled", ToastKind::Success);
+                            }
+                            Err(e) => {
+                                controller.state.hud.show_toast(
+                                    format!("Warm Standby failed: {e}"),
+                                    ToastKind::Error,
+                                );
                             }
                         }
-                        Err(e) => {
-                            controller
-                                .state
-                                .hud
-                                .show_toast(format!("{e}"), ToastKind::Warning);
-                        }
+                    } else {
+                        controller
+                            .state
+                            .hud
+                            .show_toast("Warm Standby enabled", ToastKind::Info);
                     }
+                } else {
+                    *owned_ipc_server = None;
+                    *ipc_rx = None;
+                    controller
+                        .state
+                        .hud
+                        .show_toast("Warm Standby disabled", ToastKind::Info);
                 }
             }
             AppCommand::PrintActiveFile => {
@@ -1241,6 +1356,46 @@ fn advance_animation_playback(
         return true;
     }
     false
+}
+
+fn apply_view_transform(
+    controller: &mut AppController,
+    renderer: &mut D3D11Renderer,
+    transform: ViewTransform,
+    toast_label: &str,
+) {
+    if let Some(ref img) = controller.current_image {
+        match transform_decoded_view(img, transform) {
+            Ok(transformed) => {
+                if let Err(e) = renderer.upload_image(&transformed) {
+                    controller
+                        .state
+                        .hud
+                        .show_toast(format!("GPU upload failed: {e}"), ToastKind::Error);
+                } else {
+                    let meta = vitro_core::ActiveImageMeta::from_decoded(&transformed);
+                    controller.state.camera.set_image_size(
+                        transformed.width,
+                        transformed.height,
+                        controller.state.viewport,
+                        false,
+                    );
+                    controller.state.active_image = Some(meta);
+                    controller.current_image = Some(transformed);
+                    controller
+                        .state
+                        .hud
+                        .show_toast(toast_label, ToastKind::Info);
+                }
+            }
+            Err(e) => {
+                controller
+                    .state
+                    .hud
+                    .show_toast(format!("{e}"), ToastKind::Warning);
+            }
+        }
+    }
 }
 
 fn start_or_update_watcher(

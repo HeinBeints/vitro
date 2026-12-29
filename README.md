@@ -4,11 +4,11 @@
 
 **Sub-35ms cold-start (`1.53 ms` warm IPC), glassmorphic Windows image viewer built directly on Win32, Direct3D 11, DirectComposition, and HLSL.**
 
-[![CI](https://github.com/vitro-rs/vitro/actions/workflows/ci.yml/badge.svg)](https://github.com/vitro-rs/vitro/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/vitro-rs/vitro?display_name=tag)](https://github.com/vitro-rs/vitro/releases)
+[![CI](https://github.com/HeinBeints/vitro/actions/workflows/ci.yml/badge.svg)](https://github.com/HeinBeints/vitro/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HeinBeints/vitro?display_name=tag)](https://github.com/HeinBeints/vitro/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](#license)
-[![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11%20(x64%20%7C%20ARM64)-0078D6.svg)](#installation)
-[![Binary Size](https://img.shields.io/badge/binary-2.34%20MB-brightgreen.svg)](#benchmarks--trace-startup-telemetry)
+[![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11%20(x64%20%7C%20ARM64)-0078D6.svg)](#installation--cli-usage)
+[![Binary Size](https://img.shields.io/badge/binary-2.34%20MB-brightgreen.svg)](#benchmarks----trace-startup-telemetry)
 [![Tests](https://img.shields.io/badge/tests-82%2F82%20passing-brightgreen.svg)](#tests-headless-warp-visual-regression--benchmarks)
 
 *Single portable `vitro.exe` (**2.34 MB**) · Zero UI frameworks · 120–240 Hz spring physics · Lazy-loaded GPU Dev/Artist Inspector (`0.00 ms` until invoked)*
@@ -76,18 +76,6 @@ sequenceDiagram
     Main->>Opt2: Bind precompiled PSMainInspector + CSClear/CSHistogram + lazy kamadak-exif
     Opt2-->>Main: Slide in 300px Frosted Glass Inspector Drawer at 120–240 Hz
 ```
-
-### Workspace Layout
-
-| Crate / Directory | Responsibility |
-|---|---|
-| `crates/vitro-app` | Thin `vitro.exe` binary entry point, CLI flags, keyboard/HUD interaction, 3-phase runtime loop, pure-Rust `.res` compiler (`build.rs`) embedding `packaging/vitro.manifest` + procedural multi-res prism icon |
-| `crates/vitro-win32` | Frameless Win32 windowing (`WM_NCCALCSIZE`, Per-Monitor DPI V2, Aero Snap), DWM Acrylic/Mica + Win10 fallback, `StrCmpLogicalW` folder scan, Clipboard (`PNG` + `CF_DIBV5`/`CF_DIB`/`CF_HDROP`/`CF_UNICODETEXT`), silent Recycle Bin (`IFileOperation`) + real `$Recycle.Bin` `Ctrl+Z` restore, user-SID DACL Named-Pipe IPC (`\\.\pipe\vitro-ipc-<sid>`), HKCU registration |
-| `crates/vitro-gfx` | Direct3D 11 + DirectComposition + Direct2D/DirectWrite renderer, build-time HLSL → DXBC precompilation (`build.rs` via `d3dcompiler_47.dll`, zero runtime import), Dual-Kawase glass HUD, direct BC1–BC7 mip uploads, scRGB HDR output, lazy Option 2 Inspector & `CSHistogram`, headless D3D11 WARP visual regression suite (`tests/warp_visual.rs`) |
-| `crates/vitro-decode` | Tier 1 pure-Rust SIMD decoders + lazy Tier 2 WIC fallback + lazy Tier 3 EXR/HDR/DDS/KTX2/TGA decoders + lazy `kamadak-exif` + single-block BC1–BC7 pixel probe + generational directional ring-buffer prefetcher (`DecodePool`) |
-| `crates/vitro-core` | Platform-independent state machine: critically-damped 120–240 Hz spring camera, shared image/mip/HDR DTOs, inspector state, `vitro.toml` config, undo/cull stack |
-| `crates/vitro-trace` | Zero-dependency QPC microsecond startup (`t0..t5`) & lock-free/per-slot event & frame-time profiler (`StartupReport::to_json()` / `to_table()`) |
-| `shaders/` | SM 5.0 HLSL shaders (`image_quad.hlsl`, `glass_kawase.hlsl`, `histogram_cs.hlsl`) — 10 entry points precompiled to DXBC at build time |
 
 ---
 
@@ -212,7 +200,7 @@ Automatically hydrates when pressing an inspector hotkey or opening `.dds`, `.ex
 
 ```powershell
 # Scoop (x64 & ARM64)
-scoop install https://raw.githubusercontent.com/vitro-rs/vitro/main/packaging/scoop/vitro.json
+scoop install https://raw.githubusercontent.com/HeinBeints/vitro/main/packaging/scoop/vitro.json
 
 # WinGet
 winget install Vitro.Vitro
@@ -220,7 +208,7 @@ winget install Vitro.Vitro
 
 ### Portable Binary (GitHub Releases)
 
-1. Download `vitro-vX.Y.Z-x86_64-pc-windows-msvc.zip` (or `aarch64-pc-windows-msvc.zip` for Windows on ARM) from [GitHub Releases](https://github.com/vitro-rs/vitro/releases).
+1. Download `vitro-vX.Y.Z-x86_64-pc-windows-msvc.zip` (or `aarch64-pc-windows-msvc.zip` for Windows on ARM) from [GitHub Releases](https://github.com/HeinBeints/vitro/releases).
 2. Verify the SHA-256 hash against `SHA256SUMS.txt`.
 3. Extract `vitro.exe` anywhere — no installer or runtime prerequisites needed.
 
@@ -282,7 +270,7 @@ flag_slot = 1
 ### Build & Run
 
 ```powershell
-git clone https://github.com/vitro-rs/vitro.git
+git clone https://github.com/HeinBeints/vitro.git
 cd vitro
 
 # Pure-Rust release build (precompiles HLSL shaders to DXBC & embeds Win32 manifest/icon -> 2.34 MB)
@@ -309,6 +297,150 @@ cargo test --workspace
 # Run pure-Rust SIMD / EXR / DDS decode microbenchmarks
 cargo bench -p vitro-decode --bench decode_bench
 ```
+
+---
+
+## Infrastructure, Architecture & Agent Optimization Guide
+
+This section documents Vitro's exact crate boundaries, compile-time pipelines, hard safety/latency invariants, verification commands, and high-leverage optimization targets so future engineers and AI coding agents can modify or optimize Vitro safely without reading all ~31k lines first.
+
+### 1. Workspace Crate Map & Dependency DAG
+
+```mermaid
+flowchart TD
+    app["crates/vitro-app\n(vitro.exe binary, CLI, runtime loop, build.rs .res)"]
+    win32["crates/vitro-win32\n(Win32 window, DWM, Explorer sort, Recycle Bin, Clipboard, IPC, HKCU)"]
+    gfx["crates/vitro-gfx\n(D3D11, DComp, D2D/DWrite, Dual-Kawase HUD, Inspector, build.rs HLSL)"]
+    decode["crates/vitro-decode\n(Tier 1 SIMD, Tier 2 lazy WIC, Tier 3 EXR/HDR/DDS/KTX2, DecodePool)"]
+    core["crates/vitro-core\n(Pure-Rust state machine, springs, DTOs, vitro.toml, undo)"]
+    trace["crates/vitro-trace\n(Zero-dep QPC startup & frame profiler)"]
+    shaders["shaders/*.hlsl\n(SM 5.0 DXBC compile inputs)"]
+    manifest["packaging/vitro.manifest\n(RT_MANIFEST compile input)"]
+
+    app --> win32
+    app --> gfx
+    app --> decode
+    app --> core
+    app --> trace
+
+    win32 --> core
+    win32 --> trace
+    gfx --> core
+    gfx --> trace
+    decode --> core
+    decode --> trace
+
+    shaders -. "build.rs -> OUT_DIR/*.dxbc" .-> gfx
+    manifest -. "build.rs -> pure-Rust .res" .-> app
+```
+
+| Path | Ownership & Exact Boundaries |
+|---|---|
+| `crates/vitro-trace/` | Zero external dependencies (direct `kernel32` QPC FFI). Owns `StartupPhase` (`t0..t5`, `InspectorInit`), `StartupReport::to_json()`/`to_table()`, `TraceRing`, `FrameTimeRing`, `Tracer`, `FrameTimer`. |
+| `crates/vitro-core/` | Pure platform-independent state machine (`serde`, `toml`, `thiserror` only — **no Win32 or D3D imports**). Owns `camera.rs` (spring camera), `image.rs` (`PixelFormat`, `DecodedImage`, `SUPPORTED_EXTENSIONS`), `inspector.rs` (`ChannelMode`, `ToneMapMode`, `HistogramData`, `InspectorState`), `hud.rs`, `config.rs` (`VitroConfig`), `undo.rs`, `gallery.rs`, `messages.rs` (`AppCommand`, `AppEvent`, `AppState`). |
+| `crates/vitro-decode/` | Owns `reader.rs`, `sniff.rs`, `tier1.rs`, `orient.rs`, `bmp_ico.rs`, `float16.rs`, `tier2_wic.rs`, `tier3.rs`, `exif.rs`, `probe.rs`, `clipboard.rs`, `prefetch.rs` (`DecodePool`), plus `tests/decode_tests.rs` and `benches/decode_bench.rs`. |
+| `crates/vitro-win32/` | Owns `window.rs` (frameless DWM/DPI/input/idle wait), `folder.rs` (`FindFirstFileExW` + `StrCmpLogicalW`), `file_ops.rs` (`IFileOperation` Recycle Bin + `$Recycle.Bin` restore + cull undo), `clipboard.rs`, `register.rs` (HKCU only), `ipc.rs` (user-SID Named-Pipe server/client). |
+| `crates/vitro-gfx/` | Owns `build.rs` (HLSL → DXBC), `shaders.rs` (DXBC embeds + `#[repr(C)]` cbuffers), `device.rs` (`GpuDevice` + HDR/WARP), `swapchain.rs` (`RenderSurface` + DirectComposition), `image_pass.rs`, `glass_hud.rs` (`GlassHudPass` + `HudLayout` hit-testing), `d2d_overlay.rs`, `inspector_pass.rs`, `histogram.rs`, `renderer.rs` (`D3D11Renderer`), and `tests/warp_visual.rs`. |
+| `crates/vitro-app/` | Thin binary glue (`[[bin]] name = "vitro"`): `build.rs` (pure-Rust `.res` manifest + icon), `cli.rs`, `shortcuts.rs`, `input.rs`, `controller.rs`, `hud_interact.rs`, `file_worker.rs`, `runtime.rs`, `main.rs`. |
+| `shaders/` | `image_quad.hlsl`, `glass_kawase.hlsl`, `histogram_cs.hlsl` (Shader Model 5.0 `vs_5_0`/`ps_5_0`/`cs_5_0`). |
+| `benches/` | `decode_bench.rs` (`harness = false` standalone bench) and `startup_race.ps1` (PS 5.1+/7+ reproducible cold/warm/competitor harness). |
+| `packaging/` & `.github/` | `packaging/vitro.manifest`, `packaging/scoop/vitro.json`, `packaging/winget/vitro.yaml`, and CI/CD workflows (`ci.yml`, `release.yml`, `bench.yml`). |
+
+> **Pure-Rust Build Invariant:** Never add crates that pull C/C++ build scripts (`cc`, `cmake`, `nasm-rs`, `vcpkg`, `pkg-config`). `.github/workflows/ci.yml` audits `cargo tree --workspace --prefix none` and fails CI if any appear.
+
+### 2. 3-Phase First-Pixel-First Lifecycle & Hard Invariants
+
+1. **Phase 0 (`t0..t4`, `crates/vitro-app/src/runtime.rs::run_viewer`):**
+   - If not `--warp` and not `--trace-exit`, tries `<1 ms` Warm Standby IPC handoff (`try_send_open_request`) before touching Win32 or D3D11.
+   - Spawns `vitro-phase0-decode` thread (`HybridDecoder::decode_file(&path, false)`) **in parallel** with hidden `VitroWindow::create(initially_hidden: true)` (`t1`) and `D3D11Renderer::new` (`t2`).
+   - Uploads decoded surface (`upload_image`), renders first quad via `VSMain` + `PSMain` ONLY (`Present(0, 0)` + `DComp::Commit()`, marking `t4`), and calls `window.show()` **only after** `t4` → guarantees **zero white flash**.
+   - **Hard Invariant:** Never move `vitro.toml` disk reads, Direct2D/DirectWrite creation, Dual-Kawase targets, folder scanning, or EXIF parsing before `t4`.
+2. **Phase 1 (`t5`, `hydrate_and_run_loop`):**
+   - Loads `%APPDATA%\Vitro\vitro.toml`, initializes `renderer.init_phase1_hud()`, binds dynamic `WM_NCHITTEST` layout callback, spawns `FileWorker` + `DecodePool`, and starts `StrCmpLogicalW` folder enumeration.
+3. **Phase 2 (`p2`, strictly `0.00 ms` until triggered):**
+   - `ensure_phase2_inspector()` in `crates/vitro-gfx/src/renderer.rs` lazily creates `PSMainInspector`, wrap samplers (`s2`/`s3`), `CSClearHistogram`, `CSHistogram`, the 1024-uint `RWStructuredBuffer`, and readback staging buffer ONLY when the user triggers an Inspector tool or opens `.dds`/`.exr`/`.hdr`/`.ktx2`/`.tga`.
+   - Verified by CI (`vitro.exe --warp --trace-json --trace-exit` asserts `inspector_triggered == false`) and `warp_visual.rs` (`is_phase2_ready() == false` on Phase 0).
+4. **Warm Standby IPC (`--daemon`, `run_warm_standby_daemon`):**
+   - Keeps hidden window + pre-warmed `ID3D11Device` idling at `0%` CPU on `\\.\pipe\vitro-ipc-<sid>`.
+   - On `IpcOpenRequest`: checks disk stamp `(path, size, mtime)` to reuse resident VRAM texture, falls back to `decode_pool.get_cached(&req.path)` before synchronous decode, calls `renderer.request_immediate_present()` (one-shot `Present(0, 0)` skipping 60 Hz VSync wait), hydrates Inspector (`request_inspector_hydration()`) for pro formats, and surfaces decode errors via `ToastKind::Error`.
+5. **Last-Image Deletion:** Deleting the final image in a folder emits `AppCommand::ClearImage` → `renderer.clear_image()`, dropping `ImagePass::active_image` so VRAM renders a clean glass canvas rather than a stale frame.
+
+### 3. Build-Time Shader & Win32 Resource Pipelines
+
+- **HLSL → DXBC Precompilation (`crates/vitro-gfx/build.rs`):** Dynamically loads Windows' built-in `d3dcompiler_47.dll` at build time via `kernel32` (`D3DCompileFromFile` with `ENABLE_STRICTNESS | OPTIMIZATION_LEVEL3 | WARNINGS_ARE_ERRORS`) and writes all 10 SM 5.0 entry points into `OUT_DIR/*.dxbc` (with `cargo:rerun-if-changed` on `../../shaders/*.hlsl`). `crates/vitro-gfx/src/shaders.rs` embeds them with `include_bytes!()`, guaranteeing **0 ms runtime shader compile cost** and **zero `d3dcompiler_47.dll` runtime import** (enforced in `ci.yml` via `dumpbin /imports`).
+- **Rust ↔ HLSL CBuffer Mirror Contract (`crates/vitro-gfx/src/shaders.rs` ↔ `shaders/*.hlsl`):** Every struct is `#[repr(C)]` `bytemuck::Pod` with compile-time byte-size assertions. **Whenever you edit any HLSL cbuffer, you MUST update its Rust mirror, byte-size assertion, and `crates/vitro-gfx/tests/warp_visual.rs`:**
+
+| Rust Struct (`vitro-gfx/src/shaders.rs`) | HLSL File & Slot | Size | Entry Points |
+|---|---|---:|---|
+| `ImageQuadParams` | `shaders/image_quad.hlsl` (`b0`) | `64 B` | `VSMain`, `PSMain`, `PSMainInspector` |
+| `InspectorParams` | `shaders/image_quad.hlsl` (`b1`) | `48 B` | `PSMainInspector` |
+| `KawaseParams` | `shaders/glass_kawase.hlsl` (`b0`) | `16 B` | `PSDownsample`, `PSUpsample` |
+| `GlassCompositeParams` | `shaders/glass_kawase.hlsl` (`b1`) | `128 B` | `VSPanel`, `PSGlassComposite` |
+| `HistogramParams` | `shaders/histogram_cs.hlsl` (`b0`) | `32 B` | `CSHistogram` *(paired with `CSClearHistogram` on `u0`: 1024 uints = 4 × 256 bins)* |
+
+- **Win32 Resource Embedding (`crates/vitro-app/build.rs`):** Pure-Rust `.res` generator (zero `rc.exe` / SDK dependency) compiling `packaging/vitro.manifest` (`RT_MANIFEST`: `PerMonitorV2`, Win10/11 GUID `{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}`, `asInvoker`, `longPathAware`, UTF-8 `activeCodePage`, `SegmentHeap`) and a procedural frosted-glass multi-resolution icon (`32×32` + `64×64` `RT_GROUP_ICON` / `RT_ICON`).
+
+### 4. Hybrid Decoder & Prefetch Pipeline (`crates/vitro-decode/`)
+
+- **Magic-Byte First (`reader.rs`, `sniff.rs`):** Files `>= 16 KiB` use `memmap2`; `sniff_format` inspects header/footer magic bytes (never blindly trusting file extensions).
+- **3-Tier Dispatch (`tier1.rs`, `tier2_wic.rs`, `tier3.rs`):**
+  - **Tier 1 (Pure-Rust SIMD):** `zune-jpeg` (with zero-alloc APP1 EXIF orientation `1..=8` in `orient.rs` + embedded EXIF fast preview `extract_fast_preview`), `zune-png` (8-bit SIMD) + `png` (16-bit → `Rgba16Float` + `iCCP`/`sRGB`/`gAMA`/`cICP`), `gif` (full disposal compositing), `image-webp` (static + animated), pure-Rust `bmp_ico.rs`.
+  - **Tier 2 (Lazy WIC):** Per-worker-thread `CoInitializeEx(COINIT_MULTITHREADED)` + `IWICImagingFactory` with strict COM release ordering on thread drop; handles HEIC/AVIF/TIFF/RAW/JXR + `IWICColorContext` ICC & half-float HDR at **0 KB binary cost**.
+  - **Tier 3 (Lazy Pro / GPU):** `exr`, `zune-hdr`, pure-Rust TGA, `ddsfile` (direct BC1–BC7 mip-chain VRAM pass-through), `ktx2` (direct mip pass-through + pure-Rust `ruzstd`/`miniz_oxide` capped at `256 MiB` and `max_possible_mips`), lazy `kamadak-exif` (`exif.rs`), and ~100 ns single-block 4×4 CPU probing (`probe.rs::probe_pixel`) covering all BC1–BC7 modes.
+- **Generational Ring-Buffer Prefetcher (`prefetch.rs::DecodePool`):** Worker pool capped at `(num_cpus - 1).clamp(2, 6)` with configurable RAM cap (`cache_mb`, default 512 MiB), `AtomicU64` generation cancellation dropping stale scrubs immediately, and directional prefetch window biasing (`Forward` `[N+1..N+k]`, `Backward` `[N-1..N-k]`, `Stationary` `[N+1, N-1, N+2, N-2]`).
+
+### 5. Safety, Concurrency & Win32 Invariants (Do Not Regress)
+
+| Subsystem | File(s) | Hard Invariant |
+|---|---|---|
+| **UI Thread Responsiveness** | `crates/vitro-app/src/runtime.rs`, `file_worker.rs` | UI thread must never block on disk I/O, directory enumeration, or Recycle Bin ops; background workers wake UI via `WindowWaker` (`WM_APP_WAKE`). |
+| **0% Idle Power** | `runtime.rs`, `crates/vitro-win32/src/window.rs` | Active springs/animations pace on DXGI waitable object; settled state blocks in `MsgWaitForMultipleObjectsEx` (`INFINITE` or exact HUD auto-hide timeout). |
+| **Overlapped Named-Pipe IPC** | `crates/vitro-win32/src/ipc.rs` | Every `CancelIoEx` MUST immediately drain via `cancel_and_drain_overlapped` (`GetOverlappedResult(..., true)`) before stack `OVERLAPPED`/buffers drop. `TokenUser` uses `Vec<usize>` alignment + `read_unaligned`. Pipe enforces `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, and current-user-SID DACL (`D:(A;;GA;;;{sid})`). |
+| **Clipboard Ownership & DIB Safety** | `crates/vitro-win32/src/clipboard.rs` | Once `SetClipboardData` succeeds, Windows owns the `HGLOBAL` (never `GlobalFree`). Untrusted clipboard DIBs enforce checked arithmetic, `MAX_CLIPBOARD_DIB_DIM` (32,768), and `MAX_CLIPBOARD_DIB_PIXELS` (64 MP) before allocation. |
+| **Profiler Memory Safety** | `crates/vitro-trace/src/lib.rs` | `TraceRing` is zero-`unsafe` (per-slot `Mutex<Option<SlotData>>` backed by Windows `SRWLOCK` + monotonic `write_cursor`/`min_seq`), guarded by an 8-thread MPMC wraparound + clear stress test. |
+| **GPU Texture Upload Bounds** | `crates/vitro-gfx/src/image_pass.rs` | `validate_mip_subresource` validates mip count, per-level dimensions, `pitch >= min_row_pitch`, and `(blocks_y - 1) * pitch + min_row_pitch <= mip.data.len()` before `unsafe CreateTexture2D`. |
+| **HKCU Default App Registration** | `crates/vitro-win32/src/register.rs` | Never write to `HKLM` or forge Windows `UserChoice` hashes; touch only `HKCU\Software\Classes\Vitro.Image` and `HKCU\Software\RegisteredApplications\Vitro`. |
+
+### 6. Agent Verification, Profiling & Optimization Playbook
+
+Use **Windows PowerShell 5.1+** syntax (`;` instead of `&&`). If Cargo is installed in user space, prepend `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"`.
+
+> **Toolchain Note (Local vs. CI):** GitHub Actions `windows-latest` runners use full MSVC (`ilammy/msvc-dev-cmd` for x64 + ARM64 release cross-compilation in `.github/workflows/release.yml`). On restricted local Windows hosts without admin Visual Studio BuildTools, Cargo can link natively using user-space `lld-link.exe` + extracted MSVC/Win11SDK `.lib`s configured solely in `%USERPROFILE%\.cargo\config.toml` — never commit machine-local `.cargo/config.toml` overrides to the repo.
+
+```powershell
+# 1. Format, strict lint & full 82-test workspace verification
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+$env:VITRO_FORCE_WARP = "1"; cargo test --workspace
+
+# 2. Targeted headless D3D11 WARP visual & compute regression tests (12 tests, no GPU needed)
+$env:VITRO_FORCE_WARP = "1"; cargo test -p vitro-gfx --test warp_visual -- --nocapture
+
+# 3. Pure-Rust dependency audit (must print nothing)
+cargo tree --workspace --prefix none | Select-String -Pattern '^(cc|cmake|nasm-rs|vcpkg|pkg-config) '
+
+# 4. Release build, binary size gate (<= 4.5 MB hard / <= 4.0 MB target) & zero d3dcompiler_47.dll check
+cargo build --release --locked --package vitro-app --bin vitro
+$exe = Get-Item target\release\vitro.exe; "{0:N2} MB ({1} bytes)" -f ($exe.Length/1MB), $exe.Length
+.\target\release\vitro.exe --warp --trace-json --trace-exit path\to\image.png
+
+# 5. Decode microbenchmarks & reproducible cold/warm/competitor startup race
+cargo bench -p vitro-decode --bench decode_bench
+.\benches\startup_race.ps1 -ColdRuns 10 -WarmRuns 10 -OutputMarkdown benches\results\race.md
+```
+
+### 7. High-Leverage Optimization & v0.2 Extension Map
+
+| Target Area | Exact Files & Entry Points | Optimization / Extension Opportunity |
+|---|---|---|
+| **Cold HW `D3D11CreateDevice` (`t2 = 64.6 ms` on RX 580)** | `crates/vitro-gfx/src/device.rs`, `swapchain.rs`, `crates/vitro-app/src/runtime.rs` | Profile `D3D11CreateDevice` flags, DXGI factory creation (`CreateDXGIFactory2`), and swapchain/DComp commit ordering; consider optional DXGI shader/pipeline warm hints or deferred HDR `IDXGIOutput6` query to Phase 1 when SDR is detected. |
+| **Warm Standby IPC p95 Tail (`26.0 ms` vs `1.53 ms` p50)** | `crates/vitro-app/src/runtime.rs` (`ipc_rx` loop), `crates/vitro-win32/src/ipc.rs` | Inspect first-open cold decode vs cached reuse in `ipc_rx`; investigate moving `ScanFolder` or `DComp::Commit()` latency spikes on cache misses and pre-allocating staging upload buffers. |
+| **4K PNG & HDR Decode Throughput (`t3 = 23.3 ms`)** | `crates/vitro-decode/src/tier1.rs`, `tier3.rs`, `prefetch.rs` | Benchmark `zune-png` row-filter paths, reuse scratch decode buffers per worker thread in `DecodePool`, and parallelize EXR/HDR `f32 -> f16` conversion across scanlines. |
+| **Shader Occupancy & Glass HUD Cost** | `shaders/image_quad.hlsl`, `shaders/glass_kawase.hlsl`, `shaders/histogram_cs.hlsl`, `crates/vitro-gfx/src/glass_hud.rs` | Skip Kawase downsample/upsample passes when `HudLayout::has_visible_glass()` is false (already gated — keep invariant!), reuse 1/4-res blur RTs on static frames, and stride `CSHistogram` (`stride >= 2`) for >8K textures. |
+| **Binary Size Headroom (`2.34 MB` vs `4.0 MB` goal)** | Root `Cargo.toml` `[profile.release]` | Use `cargo bloat --release -p vitro-app --bin vitro` before adding new dependencies; keep non-SIMD crates at `opt-level = "z"`. |
+| **v0.2: Live File Hot-Reload** | `crates/vitro-win32/src/folder.rs`, `crates/vitro-core/src/messages.rs`, `crates/vitro-app/src/runtime.rs` | Add `ReadDirectoryChangesW` watcher on active directory in `FileWorker`, emit `AppEvent::FileModified`, and reload texture in-place while preserving `SpringCamera` pan/zoom. |
+| **v0.2: OneDrive / Cloud Placeholder Safety** | `crates/vitro-win32/src/folder.rs`, `crates/vitro-decode/src/reader.rs` | Check `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `FILE_ATTRIBUTE_OFFLINE` during folder scan and skip prefetching dehydrated cloud placeholders until explicitly opened. |
+| **v0.2: Quick-Crop / Micro-Export & SVG / JXL / A-B Wipe** | `crates/vitro-core/src/messages.rs`, `crates/vitro-decode/src/tier3.rs`, `shaders/image_quad.hlsl`, `crates/vitro-gfx/src/image_pass.rs` | Keep all v0.2 encoders/decoders strictly lazy (Phase 2) and pure Rust so Phase 0 cold start and `<= 4.0 MB` binary size never regress. |
 
 ---
 

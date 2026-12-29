@@ -3,13 +3,13 @@ PackageIdentifier: Vitro.Vitro
 PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: Vitro Contributors
-PublisherUrl: https://github.com/vitro-rs/vitro
-PublisherSupportUrl: https://github.com/vitro-rs/vitro/issues
+PublisherUrl: https://github.com/HeinBeints/vitro
+PublisherSupportUrl: https://github.com/HeinBeints/vitro/issues
 Author: Vitro Contributors
 PackageName: Vitro
-PackageUrl: https://github.com/vitro-rs/vitro
+PackageUrl: https://github.com/HeinBeints/vitro
 License: MIT OR Apache-2.0
-LicenseUrl: https://github.com/vitro-rs/vitro/blob/main/LICENSE-MIT
+LicenseUrl: https://github.com/HeinBeints/vitro/blob/main/LICENSE-MIT
 Copyright: Copyright (c) 2026 Vitro Contributors
 ShortDescription: Sub-35ms cold-start, glassmorphic Windows image viewer with a lazy GPU Dev/Artist Inspector.
 Description: >-
@@ -30,7 +30,7 @@ Tags:
   - ktx2
   - glassmorphism
   - portable
-ReleaseNotesUrl: https://github.com/vitro-rs/vitro/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/HeinBeints/vitro/releases/tag/v0.1.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -39,10 +39,10 @@ NestedInstallerFiles:
 UpgradeBehavior: install
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/vitro-rs/vitro/releases/download/v0.1.0/vitro-v0.1.0-x86_64-pc-windows-msvc.zip
+    InstallerUrl: https://github.com/HeinBeints/vitro/releases/download/v0.1.0/vitro-v0.1.0-x86_64-pc-windows-msvc.zip
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
   - Architecture: arm64
-    InstallerUrl: https://github.com/vitro-rs/vitro/releases/download/v0.1.0/vitro-v0.1.0-aarch64-pc-windows-msvc.zip
+    InstallerUrl: https://github.com/HeinBeints/vitro/releases/download/v0.1.0/vitro-v0.1.0-aarch64-pc-windows-msvc.zip
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: singleton
 ManifestVersion: 1.6.0

@@ -55,25 +55,25 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetWindowLongPtrW, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow,
-    IsZoomed, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZEWE, MINMAXINFO, MSG, MWMO_ALERTABLE,
-    MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, QS_ALLINPUT, SIZE_MAXIMIZED, SIZE_MINIMIZED,
-    SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WHEEL_DELTA,
-    WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE, XBUTTON1,
-    XBUTTON2,
+    IsZoomed, LoadCursorW, LoadIconW, LoadImageW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE,
+    HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
+    HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZEWE, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MINMAXINFO, MSG, MWMO_ALERTABLE, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS,
+    PM_REMOVE, QS_ALLINPUT, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WHEEL_DELTA, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE, XBUTTON1, XBUTTON2,
 };
 
 // ---------------------------------------------------------------------------
@@ -445,6 +445,9 @@ pub fn wait_for_events(
 const MAIN_WINDOW_CLASS: &str = "VitroMainWindowClass";
 const MESSAGE_WINDOW_CLASS: &str = "VitroMessageWindowClass";
 
+/// Callback invoked synchronously during `WM_SIZE` for seamless live rendering while dragging edges.
+pub type LiveResizeCallback = Box<dyn FnMut(u32, u32, u32)>;
+
 struct WindowInner {
     events: RefCell<Vec<WindowEvent>>,
     dpi: Cell<u32>,
@@ -454,6 +457,7 @@ struct WindowInner {
     tracking_mouse: Cell<bool>,
     cursor_shape: Cell<CursorShape>,
     hit_test: RefCell<Option<HitTestCallback>>,
+    live_resize: RefCell<Option<LiveResizeCallback>>,
     #[cfg(windows)]
     saved_placement: Cell<WINDOWPLACEMENT>,
     saved_style: Cell<i32>,
@@ -470,6 +474,7 @@ impl WindowInner {
             tracking_mouse: Cell::new(false),
             cursor_shape: Cell::new(CursorShape::Arrow),
             hit_test: RefCell::new(None),
+            live_resize: RefCell::new(None),
             #[cfg(windows)]
             saved_placement: Cell::new(WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -625,6 +630,38 @@ impl VitroWindow {
         unsafe {
             *(*self.inner).hit_test.borrow_mut() = Some(cb);
         }
+    }
+
+    /// Installs a synchronous `WM_SIZE` callback so window resizing continuously redraws live.
+    pub fn set_live_resize_callback(&self, cb: LiveResizeCallback) {
+        unsafe {
+            *(*self.inner).live_resize.borrow_mut() = Some(cb);
+        }
+    }
+
+    /// Clears the live resize callback before dropping owned state.
+    pub fn clear_live_resize_callback(&self) {
+        unsafe {
+            *(*self.inner).live_resize.borrow_mut() = None;
+        }
+    }
+
+    /// Returns the total physical pixel resolution `(width, height)` of the monitor hosting this window.
+    pub fn monitor_resolution(&self) -> (u32, u32) {
+        #[cfg(windows)]
+        unsafe {
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let w = (info.rcMonitor.right - info.rcMonitor.left).max(640) as u32;
+                let h = (info.rcMonitor.bottom - info.rcMonitor.top).max(480) as u32;
+                return (w, h);
+            }
+        }
+        (1920, 1080)
     }
 
     /// Reveals the window cleanly (intended to be called ONLY after first `Present()` + `DComp::Commit()`).
@@ -862,6 +899,33 @@ impl VitroWindow {
     }
 
     /// Drains all pending Win32 messages non-blockingly and appends decoded [`WindowEvent`]s to `out`.
+    /// Drains all pending Win32 messages into `out` while invoking `on_resize` synchronously
+    /// inside `WM_SIZE` so modal window-edge resizing renders continuously and fluidly.
+    pub fn poll_events_with_resize(
+        &self,
+        out: &mut Vec<WindowEvent>,
+        on_resize: &mut dyn FnMut(u32, u32, u32),
+    ) -> bool {
+        // SAFETY: Scoped pointer to `on_resize` is installed ONLY for the duration of this
+        // single-threaded synchronous `poll_events` call and cleared unconditionally by `Drop`.
+        let cb_static: LiveResizeCallback = unsafe {
+            let erased: *mut (dyn FnMut(u32, u32, u32) + '_) = on_resize;
+            let static_ptr: *mut (dyn FnMut(u32, u32, u32) + 'static) = std::mem::transmute(erased);
+            Box::new(move |w, h, dpi| {
+                (*static_ptr)(w, h, dpi);
+            })
+        };
+        self.set_live_resize_callback(cb_static);
+        struct ClearGuard<'a>(&'a VitroWindow);
+        impl Drop for ClearGuard<'_> {
+            fn drop(&mut self) {
+                self.0.clear_live_resize_callback();
+            }
+        }
+        let _guard = ClearGuard(self);
+        self.poll_events(out)
+    }
+
     /// Returns `false` if `WM_QUIT` was received.
     pub fn poll_events(&self, out: &mut Vec<WindowEvent>) -> bool {
         #[cfg(windows)]
@@ -1018,12 +1082,22 @@ fn register_main_window_class() -> Result<(), Win32Error> {
             .map(HINSTANCE::from)
             .unwrap_or_default();
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+        // Load embedded Vitro app icon (RT_GROUP_ICON ID 1, MAKEINTRESOURCEW(1)) for Alt-Tab & Taskbar.
+        let icon_res = PCWSTR(std::ptr::without_provenance::<u16>(1));
+        let icon_big = unsafe { LoadIconW(hinstance, icon_res) }.unwrap_or_default();
+        let icon_small = unsafe {
+            LoadImageW(hinstance, icon_res, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR)
+                .map(|h| HICON(h.0))
+                .unwrap_or(icon_big)
+        };
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(main_wnd_proc),
             hInstance: hinstance,
+            hIcon: icon_big,
+            hIconSm: icon_small,
             hCursor: cursor,
             hbrBackground: HBRUSH::default(), // Null brush prevents GDI white flash
             lpszClassName: PCWSTR::from_raw(class_wide.as_ptr()),
@@ -1374,10 +1448,19 @@ unsafe extern "system" fn main_wnd_proc(
                 set_corner_preference(hwnd, detect_windows_version(), false);
             }
 
+            let dpi = inner.dpi.get();
+            if !minimized && width > 0 && height > 0 {
+                if let Ok(mut cb_opt) = inner.live_resize.try_borrow_mut() {
+                    if let Some(cb) = cb_opt.as_mut() {
+                        cb(width, height, dpi);
+                    }
+                }
+            }
+
             inner.push_event(WindowEvent::Resized {
                 width,
                 height,
-                dpi: inner.dpi.get(),
+                dpi,
                 minimized,
             });
             LRESULT(0)

@@ -209,10 +209,12 @@ impl HudLayout {
         let vp_w = state.viewport.width.max(1.0);
         let vp_h = state.viewport.height.max(1.0);
 
-        // Gentle automatic comfort boost on high-res (1440p/2K/4K) viewports at 100% DPI
-        // so buttons & icons stay comfortable to click without looking tiny.
+        // Resolution comfort boost strictly relative to total monitor resolution (NOT window size),
+        // so resizing the window never changes UI scale.
+        let mon_w = state.monitor_width.max(640) as f32;
+        let mon_h = state.monitor_height.max(480) as f32;
         let res_boost = if base_dpi < 1.25 {
-            (vp_w / 1380.0).max(vp_h / 860.0).clamp(1.0, 1.32)
+            (mon_w / 1920.0).max(mon_h / 1080.0).clamp(1.0, 1.35)
         } else {
             1.0
         };
@@ -459,8 +461,8 @@ impl HudLayout {
             if settings_anim > 0.01 {
                 // Smooth cubic-out Chrome-style pop-up animation (slight drop-in + fade)
                 let ease = 1.0 - (1.0 - settings_anim).powi(3);
-                let pop_w = (236.0 * s).min((usable_w - 2.0 * margin).max(160.0 * s));
-                let pop_h = 134.0 * s;
+                let pop_w = (244.0 * s).min((usable_w - 2.0 * margin).max(168.0 * s));
+                let pop_h = 148.0 * s;
                 let slide_y = (1.0 - ease) * (-8.0 * s);
                 let pop_x = (pill.right() - pop_w).max(margin);
                 let pop_y = pill.bottom() + 8.0 * s + slide_y;
@@ -473,19 +475,19 @@ impl HudLayout {
                     let inner_x = pop.x + pad;
                     let inner_w = (pop.w - 2.0 * pad).max(40.0 * s);
 
-                    let reset_w = 48.0 * s;
-                    let reset_h = 20.0 * s;
+                    let reset_w = 56.0 * s;
+                    let reset_h = 24.0 * s;
                     layout.controls.push(HudRegion {
                         control: HudControl::ResetUiScale,
                         rect: RectF::new(
                             inner_x + inner_w - reset_w,
-                            pop.y + pad,
+                            pop.y + pad - 2.0 * s,
                             reset_w,
                             reset_h,
                         ),
                     });
 
-                    let slider_y = pop.y + pad + 44.0 * s;
+                    let slider_y = pop.y + pad + 48.0 * s;
                     let slider_h = 22.0 * s;
                     let slider_rect = RectF::new(inner_x, slider_y, inner_w, slider_h);
                     layout.ui_scale_slider_track = slider_rect;
@@ -494,11 +496,11 @@ impl HudLayout {
                         rect: slider_rect,
                     });
 
-                    let ws_y = pop.y + pad + 82.0 * s;
-                    let ws_h = 26.0 * s;
+                    let ws_y = pop.y + pad + 88.0 * s;
+                    let ws_h = 34.0 * s;
                     layout.controls.push(HudRegion {
                         control: HudControl::WarmStandbyToggle,
-                        rect: RectF::new(inner_x, ws_y, inner_w, ws_h),
+                        rect: RectF::new(inner_x - 4.0 * s, ws_y, inner_w + 8.0 * s, ws_h),
                     });
                 }
             }
@@ -1083,7 +1085,9 @@ impl GlassHudPass {
                           radius_px: f32,
                           tint: [f32; 4],
                           opacity: f32,
-                          shadow_radius: f32|
+                          shadow_radius: f32,
+                          shadow_alpha: f32,
+                          shadow_offset_y: f32|
          -> Result<(), GfxError> {
             let params = GlassCompositeParams {
                 viewport_size: vp_size,
@@ -1094,8 +1098,8 @@ impl GlassHudPass {
                 tint_color: tint,
                 rim_top_color: [1.0, 1.0, 1.0, 0.14],
                 rim_bottom_color: [1.0, 1.0, 1.0, 0.04],
-                shadow_color: [0.0, 0.0, 0.0, 0.48],
-                shadow_offset_px: [0.0, 4.0 * s],
+                shadow_color: [0.0, 0.0, 0.0, shadow_alpha],
+                shadow_offset_px: [0.0, shadow_offset_y * s],
                 shadow_radius_px: shadow_radius,
                 vibrancy: 1.08,
                 grain_strength: 1.0 / 255.0,
@@ -1118,7 +1122,9 @@ impl GlassHudPass {
                 0.0,
                 [0.022, 0.023, 0.028, 0.90],
                 layout.top_pill_opacity,
-                4.0 * s,
+                18.0 * s,
+                0.22,
+                2.0,
             )?;
         }
         if let Some(rect) = layout.action_pill {
@@ -1127,7 +1133,9 @@ impl GlassHudPass {
                 rect.h * 0.5,
                 [0.024, 0.025, 0.030, 0.90],
                 layout.action_pill_opacity,
-                14.0 * s,
+                16.0 * s,
+                0.38,
+                4.0,
             )?;
         }
         if let Some(rect) = layout.settings_pill {
@@ -1136,7 +1144,9 @@ impl GlassHudPass {
                 rect.h * 0.5,
                 [0.024, 0.025, 0.030, 0.90],
                 layout.settings_pill_opacity,
-                14.0 * s,
+                16.0 * s,
+                0.38,
+                4.0,
             )?;
         }
         if let Some(rect) = layout.settings_popover {
@@ -1145,7 +1155,9 @@ impl GlassHudPass {
                 12.0 * s,
                 [0.022, 0.023, 0.028, 0.94],
                 layout.settings_popover_opacity,
-                18.0 * s,
+                20.0 * s,
+                0.42,
+                5.0,
             )?;
         }
         if let Some(rect) = layout.bottom_pill {
@@ -1154,7 +1166,9 @@ impl GlassHudPass {
                 0.0,
                 [0.022, 0.023, 0.028, 0.90],
                 layout.bottom_pill_opacity,
-                4.0 * s,
+                16.0 * s,
+                0.20,
+                -2.0,
             )?;
         }
         if let Some(rect) = layout.left_arrow {
@@ -1163,7 +1177,9 @@ impl GlassHudPass {
                 rect.w * 0.5,
                 [0.024, 0.025, 0.030, 0.86],
                 layout.arrow_opacity,
-                10.0 * s,
+                12.0 * s,
+                0.34,
+                3.0,
             )?;
         }
         if let Some(rect) = layout.right_arrow {
@@ -1172,7 +1188,9 @@ impl GlassHudPass {
                 rect.w * 0.5,
                 [0.024, 0.025, 0.030, 0.86],
                 layout.arrow_opacity,
-                10.0 * s,
+                12.0 * s,
+                0.34,
+                3.0,
             )?;
         }
         if let Some(rect) = layout.toast_pill {
@@ -1181,7 +1199,9 @@ impl GlassHudPass {
                 rect.h * 0.5,
                 [0.024, 0.025, 0.030, 0.92],
                 layout.toast_opacity,
-                14.0 * s,
+                16.0 * s,
+                0.38,
+                4.0,
             )?;
         }
         if let Some(rect) = layout.inspector_drawer {
@@ -1190,7 +1210,9 @@ impl GlassHudPass {
                 14.0 * s,
                 [0.022, 0.023, 0.028, 0.92],
                 layout.inspector_opacity,
-                18.0 * s,
+                20.0 * s,
+                0.42,
+                5.0,
             )?;
         }
         if let Some(rect) = layout.context_menu {
@@ -1199,7 +1221,9 @@ impl GlassHudPass {
                 12.0 * s,
                 [0.020, 0.021, 0.026, 0.95],
                 layout.context_menu_opacity,
-                18.0 * s,
+                20.0 * s,
+                0.44,
+                5.0,
             )?;
         }
 

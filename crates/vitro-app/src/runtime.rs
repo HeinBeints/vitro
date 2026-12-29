@@ -44,12 +44,18 @@ use crate::shortcuts::Action;
 
 /// Runs Vitro in standard single-launch mode (or hands off `<1 ms` to a Warm Standby daemon if active).
 pub fn run_viewer(args: CliArgs) -> Result<(), String> {
-    // Fast-path Warm Standby IPC handoff (<1 ms) before touching Win32 window or D3D11!
+    // Only hand off via Warm Standby IPC when the user explicitly configured single-window Reuse mode.
+    // Default `WindowMode::Multi` allows opening multiple independent Vitro instances side-by-side.
     if !args.force_warp && !args.trace_exit {
-        if let Some(ref path) = args.image_path {
-            let req = IpcOpenRequest::new(path.clone(), WindowMode::Reuse, args.trace_startup);
-            if let Ok(Some(_ack)) = try_send_open_request(&default_pipe_name(), &req) {
-                return Ok(());
+        let wants_reuse = VitroConfig::default_path()
+            .and_then(|p| VitroConfig::load_or_default(&p).ok())
+            .is_some_and(|c| c.warm_standby && c.window_mode == WindowMode::Reuse);
+        if wants_reuse {
+            if let Some(ref path) = args.image_path {
+                let req = IpcOpenRequest::new(path.clone(), WindowMode::Reuse, args.trace_startup);
+                if let Ok(Some(_ack)) = try_send_open_request(&default_pipe_name(), &req) {
+                    return Ok(());
+                }
             }
         }
     }
@@ -227,6 +233,11 @@ fn hydrate_and_run_loop(
 ) -> Result<(), String> {
     let is_daemon = daemon_ipc_rx.is_some();
 
+    // Query total physical monitor resolution so UI scale depends on monitor res (not window size).
+    let (mon_w, mon_h) = window.monitor_resolution();
+    controller.state.monitor_width = mon_w;
+    controller.state.monitor_height = mon_h;
+
     // Load user `vitro.toml` preferences post-paint (Phase 1)
     if let Some(cfg) =
         VitroConfig::default_path().and_then(|p| VitroConfig::load_or_default(&p).ok())
@@ -357,8 +368,23 @@ fn hydrate_and_run_loop(
     let mut running = true;
 
     while running {
-        // 1. Drain Win32 window messages (reuses `win_events` buffer with zero per-frame alloc)
-        if !window.poll_events(&mut win_events) && !is_daemon {
+        // 1. Drain Win32 window messages with synchronous live-resize rendering so dragging
+        // any window edge/corner continuously redraws with zero freeze or lag.
+        let live_ok = window.poll_events_with_resize(&mut win_events, &mut |w, h, dpi| {
+            let (mw, mh) = window.monitor_resolution();
+            controller.state.monitor_width = mw;
+            controller.state.monitor_height = mh;
+            let _ = renderer.resize(w, h, dpi);
+            let _ = controller.handle_event(AppEvent::WindowResized {
+                width: w,
+                height: h,
+                dpi,
+            });
+            if window_visible && renderer.render_frame(&controller.state).is_ok() {
+                *shared_layout.borrow_mut() = renderer.hud_layout().clone();
+            }
+        });
+        if !live_ok && !is_daemon {
             running = false;
         }
         for win_ev in win_events.drain(..) {
@@ -405,6 +431,9 @@ fn hydrate_and_run_loop(
                     }
                 }
                 WindowEvent::DisplayChanged => {
+                    let (mw, mh) = window.monitor_resolution();
+                    controller.state.monitor_width = mw;
+                    controller.state.monitor_height = mh;
                     let caps = renderer.refresh_display_caps();
                     cmds.extend(controller.handle_event(AppEvent::DisplayHdrChanged {
                         is_hdr: caps.is_hdr,
@@ -520,7 +549,13 @@ fn hydrate_and_run_loop(
                                 needs_redraw = true;
                             }
                             if active_slider == Some(ActiveSlider::UiScale) {
-                                let _ = controller.state.config.save_to_default_path();
+                                if let Some(committed) =
+                                    controller.state.hud.ui_scale_preview.take()
+                                {
+                                    controller.state.config.ui_scale = committed;
+                                    let _ = controller.state.config.save_to_default_path();
+                                    needs_redraw = true;
+                                }
                             }
                             active_slider = None;
                         }

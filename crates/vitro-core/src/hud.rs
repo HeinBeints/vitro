@@ -108,6 +108,8 @@ pub struct HudState {
     pub settings_open: bool,
     /// Smooth Chrome-style popup animation progress (`0.0` closed .. `1.0` open).
     pub settings_anim: f32,
+    /// Transient preview value while dragging the UI Scale slider (committed on mouse release).
+    pub ui_scale_preview: Option<f32>,
     /// Whether the right-click context menu is currently open.
     pub context_menu_open: bool,
     /// Anchor position `(x, y)` in physical pixels where the user right-clicked.
@@ -144,6 +146,7 @@ impl HudState {
             fullscreen: false,
             settings_open: false,
             settings_anim: 0.0,
+            ui_scale_preview: None,
             context_menu_open: false,
             context_menu_pos: [0.0, 0.0],
             context_menu_anim: 0.0,

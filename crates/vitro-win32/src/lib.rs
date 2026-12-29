@@ -49,8 +49,9 @@ pub use shell_actions::{
 pub use watcher::ActiveFileWatcher;
 pub use window::{
     detect_windows_version, enable_per_monitor_dpi_v2, post_wake_handle, scale_for_dpi,
-    wait_for_events, AppliedBackdrop, CursorShape, HitTestCallback, HitTestRegion, MessageWindow,
-    Modifiers, MouseButton, VirtualKey, VitroWindow, WaitOutcome, WindowEvent, WindowWaker,
+    wait_for_events, AppliedBackdrop, CursorShape, HitTestCallback, HitTestRegion,
+    LiveResizeCallback, MessageWindow, Modifiers, MouseButton, VirtualKey, VitroWindow,
+    WaitOutcome, WindowEvent, WindowWaker,
 };
 
 /// Custom Win32 wakeup message posted by background workers to wake `MsgWaitForMultipleObjectsEx`.

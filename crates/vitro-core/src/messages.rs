@@ -189,6 +189,9 @@ pub struct AppState {
     pub config: VitroConfig,
     pub viewport: Viewport,
     pub dpi: u32,
+    /// Total physical pixel resolution of the monitor hosting this window (for monitor-relative UI scaling).
+    pub monitor_width: u32,
+    pub monitor_height: u32,
     pub monitor_is_hdr: bool,
     pub camera: SpringCamera,
     pub inspector: InspectorState,
@@ -205,6 +208,8 @@ impl AppState {
             config,
             viewport,
             dpi: dpi.max(96),
+            monitor_width: 1920,
+            monitor_height: 1080,
             monitor_is_hdr: false,
             camera: SpringCamera::default(),
             inspector: InspectorState::new(),

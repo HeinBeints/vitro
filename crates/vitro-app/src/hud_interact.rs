@@ -114,18 +114,17 @@ pub fn apply_slider_value(
             } else {
                 (raw * 20.0).round() / 20.0
             };
-            controller.state.config.ui_scale = snapped.clamp(0.75, 1.75);
+            // Store preview while dragging so the Settings popover doesn't jump under the cursor.
+            controller.state.hud.ui_scale_preview = Some(snapped.clamp(0.75, 1.75));
         }
         ActiveSlider::ContextZoom => {
-            // Smooth log-scale zoom slider from 10% (0.1) to 800% (8.0)
+            // Smooth direct target zoom (log scale 10%..800%) — no exponential spring compounding!
             let target_zoom = 0.1_f32 * (8.0_f32 / 0.1_f32).powf(t);
-            let cur_zoom = controller.state.camera.zoom().max(0.01);
-            let factor = target_zoom / cur_zoom;
             let center = controller.state.viewport.center();
             controller
                 .state
                 .camera
-                .zoom_by_at(factor, center, controller.state.viewport);
+                .zoom_to_at(target_zoom, center, controller.state.viewport);
         }
     }
     cmds.push(AppCommand::RequestRedraw);

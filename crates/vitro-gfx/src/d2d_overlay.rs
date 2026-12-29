@@ -532,7 +532,7 @@ impl D2dOverlay {
                 } else {
                     rgba(1.0, 1.0, 1.0, 0.16 * alpha)
                 };
-                self.fill_rounded(rect, rect.h * 0.5, fill);
+                self.fill_rounded(rect, 7.0 * s, fill);
             }
             let icon_col = if is_destructive && is_hover {
                 rgba(1.0, 0.72, 0.74, 0.98 * alpha)
@@ -600,7 +600,7 @@ impl D2dOverlay {
             let hover = hovered == Some(HudControl::ResetUiScale);
             self.fill_rounded(
                 reset_rect,
-                6.0 * s,
+                7.0 * s,
                 rgba(1.0, 1.0, 1.0, if hover { 0.16 } else { 0.08 } * alpha),
             );
             self.draw_text(
@@ -613,8 +613,9 @@ impl D2dOverlay {
             );
         }
 
-        let scale_pct = (state.config.ui_scale * 100.0).round() as i32;
-        let label_y = pop.y + pad + 24.0 * s;
+        let display_scale = state.hud.ui_scale_preview.unwrap_or(state.config.ui_scale);
+        let scale_pct = (display_scale * 100.0).round() as i32;
+        let label_y = pop.y + pad + 26.0 * s;
         self.draw_text(
             "UI Scale",
             &fmts.body,
@@ -634,7 +635,7 @@ impl D2dOverlay {
 
         // Monochrome frosted slider track + white fill + circular thumb
         let track = layout.ui_scale_slider_track;
-        let t = ((state.config.ui_scale - 0.75) / 1.0).clamp(0.0, 1.0);
+        let t = ((display_scale - 0.75) / 1.0).clamp(0.0, 1.0);
         let bar_h = 4.0 * s;
         let bar_y = track.y + (track.h - bar_h) * 0.5;
         self.fill_rounded(
@@ -671,7 +672,7 @@ impl D2dOverlay {
         }
 
         // Divider + Warm Standby toggle row
-        let div_y = pop.y + pad + 74.0 * s;
+        let div_y = pop.y + pad + 78.0 * s;
         unsafe {
             self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.08 * alpha));
         }
@@ -680,15 +681,15 @@ impl D2dOverlay {
         if let Some(ws_rect) = layout.control_rect(HudControl::WarmStandbyToggle) {
             let hover = hovered == Some(HudControl::WarmStandbyToggle);
             if hover {
-                self.fill_rounded(ws_rect, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+                self.fill_rounded(ws_rect, 7.0 * s, rgba(1.0, 1.0, 1.0, 0.10 * alpha));
             }
             self.draw_text(
                 "Warm Standby",
                 &fmts.body,
                 RectF::new(
-                    ws_rect.x + 2.0 * s,
+                    ws_rect.x + 8.0 * s,
                     ws_rect.y,
-                    ws_rect.w - 44.0 * s,
+                    ws_rect.w - 52.0 * s,
                     ws_rect.h,
                 ),
                 rgba(0.92, 0.94, 0.96, 0.94 * alpha),
@@ -699,7 +700,7 @@ impl D2dOverlay {
             // Monochrome pill toggle switch
             let sw_w = 34.0 * s;
             let sw_h = 18.0 * s;
-            let sw_x = ws_rect.right() - sw_w - 2.0 * s;
+            let sw_x = ws_rect.right() - sw_w - 8.0 * s;
             let sw_y = ws_rect.y + (ws_rect.h - sw_h) * 0.5;
             let on = state.config.warm_standby;
             let sw_rect = RectF::new(sw_x, sw_y, sw_w, sw_h);
@@ -783,7 +784,7 @@ impl D2dOverlay {
         }
 
         let track = layout.ctx_zoom_slider_track;
-        let zoom = state.camera.zoom().clamp(0.1, 8.0);
+        let zoom = state.camera.target_zoom().clamp(0.1, 8.0);
         let zt = ((zoom / 0.1).ln() / (8.0f32 / 0.1).ln()).clamp(0.0, 1.0);
         let bar_h = 4.0 * s;
         let bar_y = track.y + (track.h - bar_h) * 0.5;

@@ -61,6 +61,12 @@ pub enum Action {
     CopyFilePath,
     CopyCursorPixel,
 
+    // v0.2 Quick Actions (Rotate, Share, Print, Save/Export)
+    RotateCw90,
+    PrintImage,
+    ShareImage,
+    SaveOrExportImage,
+
     // Animated GIF/WebP playback
     TogglePlayPause,
     PrevAnimFrame,
@@ -100,6 +106,9 @@ pub fn resolve_shortcut(
             KeyCode::Char('C') => Some(Action::CopyImage),
             KeyCode::Char('V') => Some(Action::PasteImage),
             KeyCode::Char('Z') => Some(Action::Undo),
+            KeyCode::Char('S') => Some(Action::SaveOrExportImage),
+            KeyCode::Char('P') => Some(Action::PrintImage),
+            KeyCode::Char('R') => Some(Action::RotateCw90),
             KeyCode::Char('0') => Some(Action::FitToViewport),
             KeyCode::Char('+') => Some(Action::ZoomIn),
             KeyCode::Char('-') => Some(Action::ZoomOut),

@@ -81,10 +81,10 @@ impl RectF {
     }
 }
 
-/// Interactive controls embedded inside the floating glass pills and Inspector drawer.
+/// Interactive controls embedded inside the frosted glass chrome, action pill, and Inspector drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HudControl {
-    // Top Floating Glass Pill
+    // Top Full-Width Universal Glass Title Bar
     TopBarBackground,
     PinButton,
     InspectorButton,
@@ -92,7 +92,16 @@ pub enum HudControl {
     MaximizeButton,
     CloseButton,
 
-    // Bottom Floating Glass Pill
+    // Left-Sided Floating Action Glass Pill (auto-hides on idle)
+    ActionPillBackground,
+    DeleteButton,
+    RotateButton,
+    CopyButton,
+    SaveExportButton,
+    PrintButton,
+    ShareButton,
+
+    // Very Narrow Full-Width Bottom Status Bar
     BottomBarBackground,
     PrevImage,
     NextImage,
@@ -134,10 +143,19 @@ pub struct HudRegion {
 #[derive(Debug, Clone, Default)]
 pub struct HudLayout {
     pub dpi_scale: f32,
+    /// Full-width narrow universal frosted top title bar (always visible unless fullscreen).
     pub top_pill: Option<RectF>,
     pub top_pill_opacity: f32,
+    /// Left-sided floating glass action pill below top bar (auto-hides on idle).
+    pub action_pill: Option<RectF>,
+    pub action_pill_opacity: f32,
+    /// Very narrow full-width frosted bottom status bar (always visible unless fullscreen).
     pub bottom_pill: Option<RectF>,
     pub bottom_pill_opacity: f32,
+    /// Left & right hover edge arrows on the canvas (when folder has > 1 image and pointer active).
+    pub left_arrow: Option<RectF>,
+    pub right_arrow: Option<RectF>,
+    pub arrow_opacity: f32,
     pub toast_pill: Option<RectF>,
     pub toast_opacity: f32,
     pub inspector_drawer: Option<RectF>,
@@ -155,7 +173,7 @@ pub struct HudLayout {
 }
 
 impl HudLayout {
-    /// Computes crisp DPI-scaled physical pixel rects for all HUD pills, toast, and Inspector drawer.
+    /// Computes crisp DPI-scaled physical pixel rects for all v0.2 glass chrome, pills, arrows, and Inspector drawer.
     pub fn compute(state: &AppState) -> Self {
         let s = (state.dpi.max(96) as f32) / 96.0;
         let vp_w = state.viewport.width.max(1.0);
@@ -167,15 +185,28 @@ impl HudLayout {
         };
 
         let margin = 12.0 * s;
+        let show_bars = !state.hud.fullscreen;
+        let top_bar_h = if show_bars && vp_h >= 100.0 * s {
+            32.0 * s
+        } else {
+            0.0
+        };
+        let bottom_bar_h = if show_bars && vp_h >= 120.0 * s {
+            26.0 * s
+        } else {
+            0.0
+        };
+
         let drawer_slide = state.inspector.drawer_slide.clamp(0.0, 1.0);
         let drawer_w =
             (InspectorState::DRAWER_WIDTH_PX * s).min((vp_w - 2.0 * margin).max(180.0 * s));
 
-        // 1. Right-side Option 2 Frosted Glass Inspector Drawer (slides cleanly from right edge)
+        // 1. Right-side Option 2 Frosted Glass Inspector Drawer (nested cleanly between top & bottom bars)
         let reserved_right = if drawer_slide > 0.01 {
             let x = vp_w - (drawer_w + margin) * drawer_slide;
-            let h = (vp_h - 2.0 * margin).max(160.0 * s);
-            let drawer = RectF::new(x, margin, drawer_w, h);
+            let y_top = top_bar_h + margin;
+            let h = (vp_h - top_bar_h - bottom_bar_h - 2.0 * margin).max(160.0 * s);
+            let drawer = RectF::new(x, y_top, drawer_w, h);
             layout.inspector_drawer = Some(drawer);
             layout.inspector_opacity = (drawer_slide * 1.4).clamp(0.0, 1.0);
 
@@ -299,32 +330,28 @@ impl HudLayout {
         let usable_w = (vp_w - reserved_right).max(200.0 * s);
         let hud_opacity = state.hud.opacity.clamp(0.0, 1.0);
 
-        // 2. Top Floating Glass Pill
-        if hud_opacity > 0.01 && vp_h >= 100.0 * s {
-            let pill_h = 38.0 * s;
-            let pill_w = (usable_w - 2.0 * margin).clamp(240.0 * s, 920.0 * s);
-            let pill_x = ((usable_w - pill_w) * 0.5).max(margin);
-            let pill = RectF::new(pill_x, margin, pill_w, pill_h);
-            layout.top_pill = Some(pill);
-            layout.top_pill_opacity = hud_opacity;
+        // 2. Top Full-Width Universal Frosted Title Bar (always visible unless fullscreen)
+        if top_bar_h > 0.5 {
+            let bar = RectF::new(0.0, 0.0, vp_w, top_bar_h);
+            layout.top_pill = Some(bar);
+            layout.top_pill_opacity = 1.0;
 
-            // Right-aligned buttons inside top pill: [Pin] [Insp] | [Min] [Max] [Close]
-            let btn_w = 30.0 * s;
-            let btn_h = 26.0 * s;
-            let btn_y = pill.y + (pill.h - btn_h) * 0.5;
-            let btn_gap = 4.0 * s;
-            let mut rx = pill.right() - 8.0 * s;
+            // Right-aligned window controls: [Pin] | [Min] [Max] [Close]
+            let btn_w = 32.0 * s;
+            let btn_h = 24.0 * s;
+            let btn_y = bar.y + (bar.h - btn_h) * 0.5;
+            let btn_gap = 3.0 * s;
+            let mut rx = bar.right() - 6.0 * s;
 
             let buttons = [
                 HudControl::CloseButton,
                 HudControl::MaximizeButton,
                 HudControl::MinimizeButton,
-                HudControl::InspectorButton,
                 HudControl::PinButton,
             ];
             for (idx, ctrl) in buttons.into_iter().enumerate() {
                 if idx == 3 {
-                    rx -= 6.0 * s; // visual separator between window chrome and tool toggles
+                    rx -= 6.0 * s; // separator between window chrome and Pin toggle
                 }
                 rx -= btn_w;
                 layout.controls.push(HudRegion {
@@ -335,73 +362,109 @@ impl HudLayout {
             }
         }
 
-        // 3. Bottom Floating Glass Pill (exact symmetric width around controls)
-        let mut bottom_pill_top = vp_h - margin;
+        // 3. Left-Sided Floating Glass Action Pill (auto-hides on mouse idle)
         if hud_opacity > 0.01 && vp_h >= 120.0 * s {
-            let pad = 8.0 * s;
-            let btn_h = 28.0 * s;
+            let action_buttons = [
+                HudControl::DeleteButton,
+                HudControl::RotateButton,
+                HudControl::CopyButton,
+                HudControl::SaveExportButton,
+                HudControl::PrintButton,
+                HudControl::ShareButton,
+            ];
+            let pad_x = 8.0 * s;
+            let btn_w = 30.0 * s;
+            let btn_h = 26.0 * s;
+            let gap = 4.0 * s;
+            let pill_h = 36.0 * s;
+            let pill_w = pad_x * 2.0
+                + (action_buttons.len() as f32) * btn_w
+                + ((action_buttons.len() - 1) as f32) * gap;
+            let pill_x = margin;
+            let pill_y = top_bar_h + 10.0 * s;
+            if pill_x + pill_w <= usable_w - margin + 1.0 {
+                let pill = RectF::new(pill_x, pill_y, pill_w, pill_h);
+                layout.action_pill = Some(pill);
+                layout.action_pill_opacity = hud_opacity;
+
+                let btn_y = pill.y + (pill.h - btn_h) * 0.5;
+                let mut x = pill.x + pad_x;
+                for ctrl in action_buttons {
+                    layout.controls.push(HudRegion {
+                        control: ctrl,
+                        rect: RectF::new(x, btn_y, btn_w, btn_h),
+                    });
+                    x += btn_w + gap;
+                }
+            }
+        }
+
+        // 4. Very Narrow Full-Width Bottom Status Bar (always visible unless fullscreen)
+        let mut bottom_bar_top = vp_h - margin;
+        if bottom_bar_h > 0.5 {
+            let bar_y = vp_h - bottom_bar_h;
+            let bar = RectF::new(0.0, bar_y, vp_w, bottom_bar_h);
+            layout.bottom_pill = Some(bar);
+            layout.bottom_pill_opacity = 1.0;
+            bottom_bar_top = bar.y;
+
+            // Right side controls inside bottom bar: [Backdrop] [Inspector] [Zoom / Fit]
+            let btn_h = 20.0 * s;
+            let btn_y = bar.y + (bar.h - btn_h) * 0.5;
             let gap = 6.0 * s;
-            let nav_w = 30.0 * s;
-            let zoom_w = 64.0 * s;
-            let bg_w = 94.0 * s;
-            let ch_w = 48.0 * s;
-            let reg_w = 62.0 * s;
-            let ideal_w = pad * 2.0 + nav_w * 2.0 + zoom_w + bg_w + ch_w + reg_w + gap * 5.5;
+            let mut rx = bar.right() - 10.0 * s;
 
-            let pill_h = 42.0 * s;
-            let pill_w = ideal_w.min((usable_w - 2.0 * margin).max(240.0 * s));
-            let pill_x = ((usable_w - pill_w) * 0.5).max(margin);
-            let pill_y = vp_h - margin - pill_h;
-            let pill = RectF::new(pill_x, pill_y, pill_w, pill_h);
-            layout.bottom_pill = Some(pill);
-            layout.bottom_pill_opacity = hud_opacity;
-            bottom_pill_top = pill.y;
-
-            let btn_y = pill.y + (pill.h - btn_h) * 0.5;
-            let mut x = pill.x + pad;
-
-            layout.controls.push(HudRegion {
-                control: HudControl::PrevImage,
-                rect: RectF::new(x, btn_y, nav_w, btn_h),
-            });
-            x += nav_w + gap;
-
-            layout.controls.push(HudRegion {
-                control: HudControl::NextImage,
-                rect: RectF::new(x, btn_y, nav_w, btn_h),
-            });
-            x += nav_w + gap * 1.5;
-
+            let zoom_w = 56.0 * s;
+            rx -= zoom_w;
             layout.controls.push(HudRegion {
                 control: HudControl::ZoomToggle,
-                rect: RectF::new(x, btn_y, zoom_w, btn_h),
+                rect: RectF::new(rx, btn_y, zoom_w, btn_h),
             });
-            x += zoom_w + gap;
+            rx -= gap;
 
+            let insp_w = 28.0 * s;
+            rx -= insp_w;
             layout.controls.push(HudRegion {
-                control: HudControl::BackdropCycle,
-                rect: RectF::new(x, btn_y, bg_w, btn_h),
+                control: HudControl::InspectorButton,
+                rect: RectF::new(rx, btn_y, insp_w, btn_h),
             });
-            x += bg_w + gap;
+            rx -= gap;
 
-            if x + ch_w <= pill.right() - pad + 1.0 {
+            let bg_w = 66.0 * s;
+            if rx - bg_w >= bar.x + 220.0 * s {
+                rx -= bg_w;
                 layout.controls.push(HudRegion {
-                    control: HudControl::ChannelCycle,
-                    rect: RectF::new(x, btn_y, ch_w, btn_h),
-                });
-                x += ch_w + gap;
-            }
-
-            let avail_reg = pill.right() - pad - x;
-            if avail_reg >= 46.0 * s {
-                layout.controls.push(HudRegion {
-                    control: HudControl::RegisterDefault,
-                    rect: RectF::new(x, btn_y, avail_reg.min(reg_w), btn_h),
+                    control: HudControl::BackdropCycle,
+                    rect: RectF::new(rx, btn_y, bg_w, btn_h),
                 });
             }
         }
 
-        // 4. Floating Glass Toast Notification Badge
+        // 5. Left / Right Hover Edge Arrows on the Canvas (for mouse-only folder browsing)
+        if hud_opacity > 0.01
+            && state.folder.len() > 1
+            && vp_h >= 180.0 * s
+            && usable_w >= 260.0 * s
+        {
+            let arrow_w = 34.0 * s;
+            let arrow_h = 46.0 * s;
+            let mid_y = top_bar_h + ((vp_h - top_bar_h - bottom_bar_h) - arrow_h) * 0.5;
+            let left_r = RectF::new(margin, mid_y, arrow_w, arrow_h);
+            let right_r = RectF::new(usable_w - margin - arrow_w, mid_y, arrow_w, arrow_h);
+            layout.left_arrow = Some(left_r);
+            layout.right_arrow = Some(right_r);
+            layout.arrow_opacity = hud_opacity;
+            layout.controls.push(HudRegion {
+                control: HudControl::PrevImage,
+                rect: left_r,
+            });
+            layout.controls.push(HudRegion {
+                control: HudControl::NextImage,
+                rect: right_r,
+            });
+        }
+
+        // 6. Floating Glass Toast Notification Badge
         if let Some(toast) = &state.hud.active_toast {
             if toast.opacity > 0.01 {
                 let toast_h = 34.0 * s;
@@ -409,7 +472,8 @@ impl HudLayout {
                     .clamp(112.0 * s, (usable_w - 2.0 * margin).max(112.0 * s));
                 let slide_y = (1.0 - toast.opacity) * 8.0 * s;
                 let toast_x = ((usable_w - est_w) * 0.5).max(margin);
-                let toast_y = (bottom_pill_top - 10.0 * s - toast_h + slide_y).max(margin);
+                let toast_y =
+                    (bottom_bar_top - 10.0 * s - toast_h + slide_y).max(top_bar_h + margin);
                 layout.toast_pill = Some(RectF::new(toast_x, toast_y, est_w, toast_h));
                 layout.toast_opacity = toast.opacity.clamp(0.0, 1.0);
             }
@@ -419,6 +483,12 @@ impl HudLayout {
         if let Some(r) = layout.inspector_drawer {
             layout.controls.push(HudRegion {
                 control: HudControl::InspectorDrawerBackground,
+                rect: r,
+            });
+        }
+        if let Some(r) = layout.action_pill {
+            layout.controls.push(HudRegion {
+                control: HudControl::ActionPillBackground,
                 rect: r,
             });
         }
@@ -455,14 +525,20 @@ impl HudLayout {
     /// Returns `true` if `(x, y)` lies over any visible glass HUD pill or the Inspector drawer.
     pub fn is_over_hud(&self, x: f32, y: f32) -> bool {
         self.top_pill.is_some_and(|r| r.contains(x, y))
+            || self.action_pill.is_some_and(|r| r.contains(x, y))
             || self.bottom_pill.is_some_and(|r| r.contains(x, y))
+            || self.left_arrow.is_some_and(|r| r.contains(x, y))
+            || self.right_arrow.is_some_and(|r| r.contains(x, y))
             || self.inspector_drawer.is_some_and(|r| r.contains(x, y))
     }
 
     /// Returns `true` if any frosted glass surface needs to be rendered this frame.
     pub fn has_visible_glass(&self) -> bool {
         self.top_pill.is_some()
+            || self.action_pill.is_some()
             || self.bottom_pill.is_some()
+            || self.left_arrow.is_some()
+            || self.right_arrow.is_some()
             || self.toast_pill.is_some()
             || self.inspector_drawer.is_some()
     }
@@ -819,19 +895,46 @@ impl GlassHudPass {
         if let Some(rect) = layout.top_pill {
             draw_panel(
                 rect,
-                rect.h * 0.5,
-                [0.071, 0.071, 0.086, 0.56],
+                0.0,
+                [0.067, 0.071, 0.088, 0.62],
                 layout.top_pill_opacity,
+                6.0 * s,
+            )?;
+        }
+        if let Some(rect) = layout.action_pill {
+            draw_panel(
+                rect,
+                rect.h * 0.5,
+                [0.071, 0.071, 0.086, 0.58],
+                layout.action_pill_opacity,
                 14.0 * s,
             )?;
         }
         if let Some(rect) = layout.bottom_pill {
             draw_panel(
                 rect,
-                rect.h * 0.5,
-                [0.071, 0.071, 0.086, 0.58],
+                0.0,
+                [0.067, 0.071, 0.088, 0.64],
                 layout.bottom_pill_opacity,
-                16.0 * s,
+                6.0 * s,
+            )?;
+        }
+        if let Some(rect) = layout.left_arrow {
+            draw_panel(
+                rect,
+                rect.w * 0.5,
+                [0.071, 0.071, 0.086, 0.52],
+                layout.arrow_opacity,
+                10.0 * s,
+            )?;
+        }
+        if let Some(rect) = layout.right_arrow {
+            draw_panel(
+                rect,
+                rect.w * 0.5,
+                [0.071, 0.071, 0.086, 0.52],
+                layout.arrow_opacity,
+                10.0 * s,
             )?;
         }
         if let Some(rect) = layout.toast_pill {

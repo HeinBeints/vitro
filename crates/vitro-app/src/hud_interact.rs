@@ -50,6 +50,7 @@ pub fn cursor_for_hud_control(control: Option<HudControl>, dragging_canvas: bool
         None => CursorShape::Arrow,
         Some(
             HudControl::TopBarBackground
+            | HudControl::ActionPillBackground
             | HudControl::BottomBarBackground
             | HudControl::InspectorDrawerBackground,
         ) => CursorShape::Arrow,
@@ -110,9 +111,39 @@ pub fn handle_hud_click(
 ) -> (Vec<AppCommand>, Option<ActiveSlider>, HudWindowEffect) {
     match hit.control {
         HudControl::TopBarBackground => (Vec::new(), None, HudWindowEffect::StartSystemMove),
-        HudControl::BottomBarBackground | HudControl::InspectorDrawerBackground => {
-            (Vec::new(), None, HudWindowEffect::None)
-        }
+        HudControl::ActionPillBackground
+        | HudControl::BottomBarBackground
+        | HudControl::InspectorDrawerBackground => (Vec::new(), None, HudWindowEffect::None),
+        HudControl::DeleteButton => (
+            controller.dispatch_action(Action::DeleteToRecycleBin),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::RotateButton => (
+            controller.dispatch_action(Action::RotateCw90),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::CopyButton => (
+            controller.dispatch_action(Action::CopyImage),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::SaveExportButton => (
+            controller.dispatch_action(Action::SaveOrExportImage),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::PrintButton => (
+            controller.dispatch_action(Action::PrintImage),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::ShareButton => (
+            controller.dispatch_action(Action::ShareImage),
+            None,
+            HudWindowEffect::None,
+        ),
         HudControl::PinButton => (
             controller.dispatch_action(Action::TogglePin),
             None,

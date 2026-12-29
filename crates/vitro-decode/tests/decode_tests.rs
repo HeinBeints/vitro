@@ -341,7 +341,7 @@ fn make_ktx2_file(
     let mut offsets = vec![0u64; payloads.len()];
     let mut body = Vec::new();
     for i in (0..payloads.len()).rev() {
-        while (data_start + body.len()) % 16 != 0 {
+        while !(data_start + body.len()).is_multiple_of(16) {
             body.push(0);
         }
         offsets[i] = (data_start + body.len()) as u64;

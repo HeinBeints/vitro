@@ -161,6 +161,11 @@ pub fn build_registration_plan(exe_path: &Path) -> RegistrationPlan {
         }
     }
 
+    let mut cleanup_values = vec![(
+        r"Software\RegisteredApplications".into(),
+        REGISTERED_APP_NAME.into(),
+    )];
+
     for ext in extensions {
         entries.push(RegStringEntry {
             subkey: file_assoc_key.clone(),
@@ -169,9 +174,16 @@ pub fn build_registration_plan(exe_path: &Path) -> RegistrationPlan {
         });
         entries.push(RegStringEntry {
             subkey: supported_types_key.clone(),
-            value_name: ext,
+            value_name: ext.clone(),
             value_data: String::new(),
         });
+        let open_with_progids = format!(r"Software\Classes\{ext}\OpenWithProgids");
+        entries.push(RegStringEntry {
+            subkey: open_with_progids.clone(),
+            value_name: PROG_ID.into(),
+            value_data: String::new(),
+        });
+        cleanup_values.push((open_with_progids, PROG_ID.into()));
     }
 
     let cleanup_trees = vec![
@@ -180,10 +192,6 @@ pub fn build_registration_plan(exe_path: &Path) -> RegistrationPlan {
         classes_app,
         app_paths,
     ];
-    let cleanup_values = vec![(
-        r"Software\RegisteredApplications".into(),
-        REGISTERED_APP_NAME.into(),
-    )];
 
     RegistrationPlan {
         exe_path: exe_path.to_path_buf(),
@@ -477,7 +485,7 @@ mod tests {
             .expect("RegisteredApplications entry");
         assert_eq!(reg_app.value_data, CAPABILITIES_SUBKEY);
 
-        // Verify all 16 primary formats are bound under Capabilities\FileAssociations
+        // Verify all 16 primary formats are bound under Capabilities\FileAssociations and OpenWithProgids
         for ext in PRIMARY_EXTENSIONS {
             let found = plan.entries.iter().any(|e| {
                 e.subkey == r"Software\Vitro\Capabilities\FileAssociations"
@@ -485,6 +493,17 @@ mod tests {
                     && e.value_data == PROG_ID
             });
             assert!(found, "missing FileAssociations entry for {ext}");
+
+            let open_with_key = format!(r"Software\Classes\{ext}\OpenWithProgids");
+            let found_open_with = plan.entries.iter().any(|e| {
+                e.subkey == open_with_key && e.value_name == PROG_ID && e.value_data.is_empty()
+            });
+            assert!(found_open_with, "missing OpenWithProgids entry for {ext}");
+            assert!(
+                plan.cleanup_values
+                    .contains(&(open_with_key, PROG_ID.to_string())),
+                "missing OpenWithProgids cleanup entry for {ext}"
+            );
         }
 
         // Verify cleanup list covers all created subtrees without deleting shared parent keys

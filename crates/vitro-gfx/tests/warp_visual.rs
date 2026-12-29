@@ -834,23 +834,28 @@ fn glass_hud_showcase_layout_and_visual_check() {
     renderer.set_hovered_control(Some(HudControl::ZoomToggle));
     renderer.render_frame(&state).expect("render showcase");
 
-    // Verify none of the major floating glass panels overlap each other!
+    // Verify none of the major glass chrome/panels overlap each other!
     let layout = renderer.hud_layout();
-    let top = layout.top_pill.expect("top pill");
-    let bot = layout.bottom_pill.expect("bottom pill");
+    let top = layout.top_pill.expect("top title bar");
+    let action = layout.action_pill.expect("left action pill");
+    let bot = layout.bottom_pill.expect("bottom status bar");
     let toast = layout.toast_pill.expect("toast pill");
     let drawer = layout.inspector_drawer.expect("inspector drawer");
     assert!(
-        top.right() < drawer.x,
-        "top pill must not collide with open inspector drawer"
+        top.bottom() < drawer.y,
+        "top title bar must sit cleanly above open inspector drawer"
     );
     assert!(
-        bot.right() < drawer.x,
-        "bottom pill must not collide with open inspector drawer"
+        drawer.bottom() < bot.y,
+        "bottom status bar must sit cleanly below open inspector drawer"
+    );
+    assert!(
+        action.right() < drawer.x,
+        "left action pill must not collide with open inspector drawer"
     );
     assert!(
         toast.bottom() < bot.y,
-        "toast must float cleanly above bottom pill"
+        "toast must float cleanly above bottom status bar"
     );
 
     if let Ok(raw_path) = std::env::var("VITRO_SAVE_PREVIEW_RAW") {

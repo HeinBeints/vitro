@@ -18,13 +18,17 @@ use vitro_core::{
     AppCommand, AppEvent, DecodePriority, DecodedImage, ImageSourceFormat, ToastKind, Viewport,
     VitroConfig, WindowBackdrop, WindowMode,
 };
-use vitro_decode::{DecodePool, DecodePoolEvent, HybridDecoder, ImageDecoder, PrefetchConfig};
+use vitro_decode::{
+    export_jpeg, export_png, export_webp, rotate_decoded_cw90, DecodePool, DecodePoolEvent,
+    HybridDecoder, ImageDecoder, PrefetchConfig,
+};
 use vitro_gfx::{D3D11Renderer, HudLayout, RendererBackend, RendererConfig, VitroRenderer};
 use vitro_trace::{mark_phase, record_frame_us, startup_report, FrameTimer, StartupPhase};
 use vitro_win32::{
-    copy_decoded_image, copy_text, default_pipe_name, enable_per_monitor_dpi_v2, paste_image,
-    register_current_exe, try_send_open_request, ClipboardContent, IpcOpenRequest, IpcServer,
-    MouseButton, VitroWindow, WaitOutcome, WindowConfig, WindowEvent,
+    copy_decoded_image, copy_file_to_clipboard_hdrop, copy_text, default_pipe_name,
+    enable_per_monitor_dpi_v2, paste_image, pick_save_as_path, print_file, register_current_exe,
+    try_send_open_request, ActiveFileWatcher, ClipboardContent, ExportFormat, IpcOpenRequest,
+    IpcServer, MouseButton, VitroWindow, WaitOutcome, WindowConfig, WindowEvent, WindowWaker,
 };
 
 use crate::cli::CliArgs;
@@ -279,11 +283,14 @@ fn hydrate_and_run_loop(
         None
     };
 
-    // Kick off Phase 1 Explorer-sorted folder scan for the active file
+    let mut active_watcher: Option<(PathBuf, ActiveFileWatcher)> = None;
+
+    // Kick off Phase 1 Explorer-sorted folder scan + hot-reload watcher for the active file
     if let Some(active_path) = controller.state.folder.current_path().map(PathBuf::from) {
         file_worker.send(FileWorkerTask::ScanFolder {
-            active_file: active_path,
+            active_file: active_path.clone(),
         });
+        start_or_update_watcher(&mut active_watcher, active_path, &event_tx, waker);
     }
 
     // If a pro texture format (.dds/.exr/.hdr/.ktx2/.tga) auto-opened the Inspector,
@@ -308,6 +315,8 @@ fn hydrate_and_run_loop(
             &decode_pool,
             &file_worker,
             &event_tx,
+            &mut active_watcher,
+            waker,
         );
     }
 
@@ -567,6 +576,8 @@ fn hydrate_and_run_loop(
                 &decode_pool,
                 &file_worker,
                 &event_tx,
+                &mut active_watcher,
+                waker,
             ) {
                 if is_daemon {
                     window.hide();
@@ -626,6 +637,8 @@ fn hydrate_and_run_loop(
                     &decode_pool,
                     &file_worker,
                     &event_tx,
+                    &mut active_watcher,
+                    waker,
                 ) {
                     running = false;
                 }
@@ -644,6 +657,8 @@ fn hydrate_and_run_loop(
                 &decode_pool,
                 &file_worker,
                 &event_tx,
+                &mut active_watcher,
+                waker,
             ) {
                 running = false;
             }
@@ -771,9 +786,12 @@ fn hydrate_and_run_loop(
                         &decode_pool,
                         &file_worker,
                         &event_tx,
+                        &mut active_watcher,
+                        waker,
                     );
                 }
 
+                start_or_update_watcher(&mut active_watcher, req.path.clone(), &event_tx, waker);
                 file_worker.send(FileWorkerTask::ScanFolder {
                     active_file: req.path,
                 });
@@ -857,6 +875,7 @@ fn hydrate_and_run_loop(
 
 /// Executes emitted [`AppCommand`]s across `vitro-win32`, `vitro-decode`, `vitro-gfx`, and `FileWorker`.
 /// Returns `true` if `AppCommand::CloseWindow` was requested.
+#[allow(clippy::too_many_arguments)]
 fn execute_commands(
     commands: Vec<AppCommand>,
     window: &VitroWindow,
@@ -865,6 +884,8 @@ fn execute_commands(
     decode_pool: &DecodePool,
     file_worker: &FileWorker,
     event_tx: &Sender<AppEvent>,
+    active_watcher: &mut Option<(PathBuf, ActiveFileWatcher)>,
+    waker: WindowWaker,
 ) -> bool {
     let mut close_requested = false;
     let mut prefetch_targets: Vec<PathBuf> = Vec::new();
@@ -1002,6 +1023,152 @@ fn execute_commands(
                         .show_toast(format!("Paste failed: {e}"), ToastKind::Error);
                 }
             },
+            AppCommand::RotateActiveImageCw90 => {
+                if let Some(ref img) = controller.current_image {
+                    match rotate_decoded_cw90(img) {
+                        Ok(rotated) => {
+                            if let Err(e) = renderer.upload_image(&rotated) {
+                                controller.state.hud.show_toast(
+                                    format!("GPU upload failed: {e}"),
+                                    ToastKind::Error,
+                                );
+                            } else {
+                                let meta = vitro_core::ActiveImageMeta::from_decoded(&rotated);
+                                controller.state.camera.set_image_size(
+                                    rotated.width,
+                                    rotated.height,
+                                    controller.state.viewport,
+                                    false,
+                                );
+                                controller.state.active_image = Some(meta);
+                                controller.current_image = Some(rotated);
+                                controller
+                                    .state
+                                    .hud
+                                    .show_toast("Rotated 90°", ToastKind::Info);
+                            }
+                        }
+                        Err(e) => {
+                            controller
+                                .state
+                                .hud
+                                .show_toast(format!("{e}"), ToastKind::Warning);
+                        }
+                    }
+                }
+            }
+            AppCommand::PrintActiveFile => {
+                if let Some(path) = controller
+                    .state
+                    .active_image
+                    .as_ref()
+                    .and_then(|m| m.source_path.as_deref())
+                {
+                    match print_file(window.raw_handle().0, path) {
+                        Ok(()) => controller
+                            .state
+                            .hud
+                            .show_toast("Opened Windows Print dialog", ToastKind::Info),
+                        Err(e) => controller
+                            .state
+                            .hud
+                            .show_toast(format!("Print failed: {e}"), ToastKind::Error),
+                    }
+                } else {
+                    controller
+                        .state
+                        .hud
+                        .show_toast("Save image first to print", ToastKind::Warning);
+                }
+            }
+            AppCommand::ShareActiveFile => {
+                if let Some(path) = controller
+                    .state
+                    .active_image
+                    .as_ref()
+                    .and_then(|m| m.source_path.as_deref())
+                {
+                    match copy_file_to_clipboard_hdrop(path) {
+                        Ok(()) => controller.state.hud.show_toast(
+                            "Ready to share — file copied (Ctrl+V into any app)",
+                            ToastKind::Success,
+                        ),
+                        Err(e) => controller
+                            .state
+                            .hud
+                            .show_toast(format!("Share failed: {e}"), ToastKind::Error),
+                    }
+                } else if let Some(ref img) = controller.current_image {
+                    match copy_decoded_image(img) {
+                        Ok(()) => controller.state.hud.show_toast(
+                            "Image copied — Ctrl+V into any app to share",
+                            ToastKind::Success,
+                        ),
+                        Err(e) => controller
+                            .state
+                            .hud
+                            .show_toast(format!("Share failed: {e}"), ToastKind::Error),
+                    }
+                }
+            }
+            AppCommand::SaveOrExportActiveImage => {
+                if let Some(ref img) = controller.current_image {
+                    let src_path = img.source_path.as_deref();
+                    match pick_save_as_path(window.raw_handle().0, src_path) {
+                        Ok(Some(sel)) => {
+                            let res: Result<(), String> = match sel.format {
+                                ExportFormat::Original => {
+                                    if let Some(src) = src_path {
+                                        if src == sel.path.as_path() {
+                                            Ok(())
+                                        } else {
+                                            std::fs::copy(src, &sel.path)
+                                                .map(|_| ())
+                                                .map_err(|e| e.to_string())
+                                        }
+                                    } else {
+                                        export_png(img, &sel.path).map_err(|e| e.to_string())
+                                    }
+                                }
+                                ExportFormat::Png => {
+                                    export_png(img, &sel.path).map_err(|e| e.to_string())
+                                }
+                                ExportFormat::Jpeg => {
+                                    export_jpeg(img, &sel.path).map_err(|e| e.to_string())
+                                }
+                                ExportFormat::Webp => {
+                                    export_webp(img, &sel.path).map_err(|e| e.to_string())
+                                }
+                            };
+                            match res {
+                                Ok(()) => {
+                                    let name = sel
+                                        .path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("image");
+                                    controller
+                                        .state
+                                        .hud
+                                        .show_toast(format!("Saved {name}"), ToastKind::Success);
+                                }
+                                Err(e) => controller
+                                    .state
+                                    .hud
+                                    .show_toast(format!("Save failed: {e}"), ToastKind::Error),
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => controller
+                            .state
+                            .hud
+                            .show_toast(format!("Save dialog failed: {e}"), ToastKind::Error),
+                    }
+                }
+            }
+            AppCommand::WatchFile { path } => {
+                start_or_update_watcher(active_watcher, path, event_tx, waker);
+            }
             AppCommand::SetAlwaysOnTop(pinned) => {
                 window.set_always_on_top(pinned);
             }
@@ -1067,6 +1234,29 @@ fn advance_animation_playback(
         return true;
     }
     false
+}
+
+fn start_or_update_watcher(
+    active_watcher: &mut Option<(PathBuf, ActiveFileWatcher)>,
+    path: PathBuf,
+    event_tx: &Sender<AppEvent>,
+    waker: WindowWaker,
+) {
+    if active_watcher
+        .as_ref()
+        .is_some_and(|(watched, _)| watched == &path)
+    {
+        return;
+    }
+    *active_watcher = None;
+    let tx = event_tx.clone();
+    if let Ok(watcher) = ActiveFileWatcher::start(path.clone(), waker, move |modified_path| {
+        let _ = tx.send(AppEvent::FileModified {
+            path: modified_path,
+        });
+    }) {
+        *active_watcher = Some((path, watcher));
+    }
 }
 
 fn file_disk_stamp(path: &Path) -> Option<(PathBuf, u64, Option<SystemTime>)> {

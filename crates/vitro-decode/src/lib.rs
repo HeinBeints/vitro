@@ -5,6 +5,7 @@
 pub mod bmp_ico;
 pub mod clipboard;
 pub mod exif;
+pub mod export;
 pub mod float16;
 pub mod orient;
 pub mod prefetch;
@@ -22,6 +23,7 @@ use vitro_core::{DecodePriority, DecodedImage, ExifSummary, ImageSourceFormat};
 
 pub use clipboard::decode_clipboard_bytes;
 pub use exif::{load_exif_from_bytes, load_exif_from_path};
+pub use export::{decoded_to_rgba8, export_jpeg, export_png, export_webp, rotate_decoded_cw90};
 pub use float16::f32_to_f16;
 pub use prefetch::{
     compute_prefetch_window, DecodePool, DecodePoolEvent, PrefetchConfig, PrefetchDirection,

@@ -212,9 +212,13 @@ impl D2dOverlay {
         if let Some(pill) = layout.top_pill {
             self.draw_top_pill(pill, layout.top_pill_opacity, state, layout, hovered);
         }
+        if let Some(pill) = layout.action_pill {
+            self.draw_action_pill(pill, layout.action_pill_opacity, layout, hovered);
+        }
         if let Some(pill) = layout.bottom_pill {
             self.draw_bottom_pill(pill, layout.bottom_pill_opacity, state, layout, hovered);
         }
+        self.draw_edge_arrows(layout, hovered);
         if let (Some(pill), Some(toast)) = (layout.toast_pill, &state.hud.active_toast) {
             self.draw_toast(
                 pill,
@@ -238,7 +242,7 @@ impl D2dOverlay {
     }
 
     // -----------------------------------------------------------------------
-    // Top Floating Glass Pill
+    // Top Full-Width Universal Glass Title Bar
     // -----------------------------------------------------------------------
     fn draw_top_pill(
         &self,
@@ -259,59 +263,42 @@ impl D2dOverlay {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Vitro".to_string());
 
-        let meta_badge = if let Some(m) = &state.active_image {
-            let idx_str = match (state.folder.current_index(), state.folder.len()) {
-                (Some(i), n) if n > 1 => format!("  ·  [{} / {}]", i + 1, n),
-                _ => String::new(),
-            };
-            format!(
-                "{}  ·  {}×{}{idx_str}",
-                m.container.display_name(),
-                m.width,
-                m.height
-            )
-        } else {
-            "Drop an image or Ctrl+V to open".to_string()
+        let center_title = match (state.folder.current_index(), state.folder.len()) {
+            (Some(i), n) if n > 1 => format!("{filename}   ·   {} / {}", i + 1, n),
+            _ => filename,
         };
 
-        // Compute available text width left of the Pin button
-        let right_limit = layout
-            .control_rect(HudControl::PinButton)
-            .map(|r| r.x - 10.0 * s)
-            .unwrap_or(pill.right() - 16.0 * s);
-
-        let text_x = pill.x + 14.0 * s;
-        let text_w = (right_limit - text_x).max(40.0 * s);
-
-        // Split title & metadata cleanly inside the pill
-        let title_w = (text_w * 0.56).min(360.0 * s);
-        let title_rect = RectF::new(text_x, pill.y, title_w, pill.h);
+        // Left subtle app brand (gives universal Windows title bar balance)
+        let brand_w = 64.0 * s;
         self.draw_text(
-            &filename,
-            &fmts.title,
-            title_rect,
-            rgba(0.96, 0.97, 1.0, 0.96 * alpha),
+            "Vitro",
+            &fmts.small,
+            RectF::new(pill.x + 12.0 * s, pill.y, brand_w, pill.h),
+            rgba(0.84, 0.88, 0.96, 0.86 * alpha),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         );
 
-        let meta_x = text_x + title_w + 8.0 * s;
-        let meta_w = (right_limit - meta_x).max(0.0);
-        if meta_w > 48.0 * s {
-            self.draw_text(
-                &meta_badge,
-                &fmts.small,
-                RectF::new(meta_x, pill.y, meta_w, pill.h),
-                rgba(0.76, 0.80, 0.88, 0.82 * alpha),
-                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            );
-        }
+        // Centered filename + folder count, clamped cleanly between brand and right chrome
+        let right_limit = layout
+            .control_rect(HudControl::PinButton)
+            .map(|r| r.x - 10.0 * s)
+            .unwrap_or(pill.right() - 150.0 * s);
+        let side_reserve = (pill.right() - right_limit).max(brand_w + 18.0 * s);
+        let center_w = (pill.w - 2.0 * side_reserve).max(80.0 * s);
+        let center_x = pill.x + (pill.w - center_w) * 0.5;
+        self.draw_text(
+            &center_title,
+            &fmts.title,
+            RectF::new(center_x, pill.y, center_w, pill.h),
+            rgba(0.96, 0.97, 1.0, 0.96 * alpha),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
 
-        // Action & window buttons
+        // Right-aligned window controls: Pin | Min, Max, Close (preserving existing icon designs)
         let buttons = [
             (HudControl::PinButton, state.hud.pinned_on_top, false),
-            (HudControl::InspectorButton, state.inspector.open, false),
             (HudControl::MinimizeButton, false, false),
             (HudControl::MaximizeButton, state.hud.fullscreen, false),
             (HudControl::CloseButton, false, true),
@@ -397,16 +384,171 @@ impl D2dOverlay {
                     stroke,
                 );
             }
+            HudControl::DeleteButton => {
+                // Minimal trash can icon
+                self.draw_line(
+                    cx - 5.0 * s,
+                    cy - 3.5 * s,
+                    cx + 5.0 * s,
+                    cy - 3.5 * s,
+                    stroke,
+                );
+                self.draw_line(
+                    cx - 2.0 * s,
+                    cy - 5.5 * s,
+                    cx + 2.0 * s,
+                    cy - 5.5 * s,
+                    stroke,
+                );
+                let body = RectF::new(cx - 3.8 * s, cy - 3.0 * s, 7.6 * s, 8.5 * s);
+                self.stroke_rounded(body, 1.2 * s, color, stroke);
+                self.draw_line(
+                    cx - 1.3 * s,
+                    cy - 0.8 * s,
+                    cx - 1.3 * s,
+                    cy + 3.4 * s,
+                    stroke,
+                );
+                self.draw_line(
+                    cx + 1.3 * s,
+                    cy - 0.8 * s,
+                    cx + 1.3 * s,
+                    cy + 3.4 * s,
+                    stroke,
+                );
+            }
+            HudControl::RotateButton => {
+                // Clockwise 90° rotate icon
+                let arc = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx,
+                        y: cy + 0.5 * s,
+                    },
+                    radiusX: 4.5 * s,
+                    radiusY: 4.5 * s,
+                };
+                unsafe {
+                    self.ctx.DrawEllipse(&arc, &self.brush, stroke, None);
+                }
+                // Arrowhead at top-right
+                self.draw_line(
+                    cx + 2.5 * s,
+                    cy - 4.8 * s,
+                    cx + 5.6 * s,
+                    cy - 2.6 * s,
+                    stroke,
+                );
+                self.draw_line(
+                    cx + 5.6 * s,
+                    cy - 2.6 * s,
+                    cx + 2.6 * s,
+                    cy - 1.0 * s,
+                    stroke,
+                );
+            }
+            HudControl::CopyButton => {
+                // Two overlapping rounded squares
+                let back = RectF::new(cx - 4.5 * s, cy - 5.0 * s, 6.5 * s, 7.2 * s);
+                let front = RectF::new(cx - 1.5 * s, cy - 2.0 * s, 6.5 * s, 7.2 * s);
+                self.stroke_rounded(back, 1.3 * s, color, stroke);
+                self.stroke_rounded(front, 1.3 * s, color, stroke);
+            }
+            HudControl::SaveExportButton => {
+                // Downward export arrow into tray
+                self.draw_line(cx, cy - 5.2 * s, cx, cy + 1.8 * s, stroke);
+                self.draw_line(cx - 3.0 * s, cy - 1.0 * s, cx, cy + 2.0 * s, stroke);
+                self.draw_line(cx + 3.0 * s, cy - 1.0 * s, cx, cy + 2.0 * s, stroke);
+                self.draw_line(
+                    cx - 5.0 * s,
+                    cy + 2.2 * s,
+                    cx - 5.0 * s,
+                    cy + 4.8 * s,
+                    stroke,
+                );
+                self.draw_line(
+                    cx - 5.0 * s,
+                    cy + 4.8 * s,
+                    cx + 5.0 * s,
+                    cy + 4.8 * s,
+                    stroke,
+                );
+                self.draw_line(
+                    cx + 5.0 * s,
+                    cy + 4.8 * s,
+                    cx + 5.0 * s,
+                    cy + 2.2 * s,
+                    stroke,
+                );
+            }
+            HudControl::PrintButton => {
+                // Minimal printer silhouette
+                let top_paper = RectF::new(cx - 3.2 * s, cy - 5.2 * s, 6.4 * s, 3.0 * s);
+                let body = RectF::new(cx - 5.2 * s, cy - 2.2 * s, 10.4 * s, 5.0 * s);
+                let bot_paper = RectF::new(cx - 3.2 * s, cy + 1.2 * s, 6.4 * s, 4.0 * s);
+                self.stroke_rounded(top_paper, 0.8 * s, color, stroke);
+                self.stroke_rounded(body, 1.4 * s, color, stroke);
+                self.stroke_rounded(bot_paper, 0.8 * s, color, stroke);
+            }
+            HudControl::ShareButton => {
+                // Share arrow out of rounded box
+                let tray = RectF::new(cx - 4.6 * s, cy - 1.0 * s, 9.2 * s, 6.0 * s);
+                self.stroke_rounded(tray, 1.5 * s, color, stroke);
+                self.draw_line(cx, cy + 1.2 * s, cx, cy - 5.4 * s, stroke);
+                self.draw_line(cx - 2.8 * s, cy - 2.8 * s, cx, cy - 5.4 * s, stroke);
+                self.draw_line(cx + 2.8 * s, cy - 2.8 * s, cx, cy - 5.4 * s, stroke);
+            }
             _ => {}
         }
     }
 
     // -----------------------------------------------------------------------
-    // Bottom Floating Glass Pill
+    // Left-Sided Floating Glass Action Pill (auto-hides on idle)
+    // -----------------------------------------------------------------------
+    fn draw_action_pill(
+        &self,
+        _pill: RectF,
+        alpha: f32,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
+        let buttons = [
+            (HudControl::DeleteButton, true),
+            (HudControl::RotateButton, false),
+            (HudControl::CopyButton, false),
+            (HudControl::SaveExportButton, false),
+            (HudControl::PrintButton, false),
+            (HudControl::ShareButton, false),
+        ];
+
+        for (ctrl, is_destructive) in buttons {
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let is_hover = hovered == Some(ctrl);
+            if is_hover {
+                let fill = if is_destructive {
+                    rgba(0.92, 0.28, 0.34, 0.32 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+                };
+                self.fill_rounded(rect, rect.h * 0.5, fill);
+            }
+            let icon_col = if is_destructive && is_hover {
+                rgba(1.0, 0.72, 0.74, 0.98 * alpha)
+            } else {
+                rgba(0.94, 0.96, 1.0, 0.92 * alpha)
+            };
+            self.draw_top_icon(ctrl, rect, icon_col, s);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Very Narrow Full-Width Bottom Status Bar
     // -----------------------------------------------------------------------
     fn draw_bottom_pill(
         &self,
-        _pill: RectF,
+        pill: RectF,
         alpha: f32,
         state: &AppState,
         layout: &HudLayout,
@@ -415,65 +557,132 @@ impl D2dOverlay {
         let s = layout.dpi_scale;
         let fmts = self.formats.as_ref().unwrap();
 
-        let zoom_label = format!("{:.0}%", state.camera.zoom_percent());
-        let bg_label = state.hud.backdrop.label();
-        let ch_label = state.inspector.channel_mode.label();
-
-        let items: [(HudControl, &str, bool); 6] = [
-            (HudControl::PrevImage, "‹", false),
-            (HudControl::NextImage, "›", false),
-            (HudControl::ZoomToggle, &zoom_label, false),
-            (HudControl::BackdropCycle, bg_label, false),
-            (
-                HudControl::ChannelCycle,
-                ch_label,
-                state.inspector.channel_mode != ChannelMode::Rgb,
-            ),
-            (HudControl::RegisterDefault, "Default", false),
-        ];
-
-        for (ctrl, label, active) in items {
-            let Some(rect) = layout.control_rect(ctrl) else {
-                continue;
+        // Left side: File type · Dimensions · File Size (+ active channel if swizzled)
+        let status_text = if let Some(m) = &state.active_image {
+            let size_str = format_file_size(m.file_size_bytes);
+            let ch_suffix = if state.inspector.channel_mode != ChannelMode::Rgb {
+                format!("   ·   CH: {}", state.inspector.channel_mode.label())
+            } else {
+                String::new()
             };
-            let is_hover = hovered == Some(ctrl);
-            let bg = if active {
-                rgba(0.36, 0.78, 0.98, 0.30 * alpha)
-            } else if is_hover {
+            if m.file_size_bytes > 0 {
+                format!(
+                    "{}   ·   {} × {}   ·   {}{ch_suffix}",
+                    m.container.display_name(),
+                    m.width,
+                    m.height,
+                    size_str
+                )
+            } else {
+                format!(
+                    "{}   ·   {} × {}{ch_suffix}",
+                    m.container.display_name(),
+                    m.width,
+                    m.height
+                )
+            }
+        } else {
+            "Drop an image or press Ctrl+V to open".to_string()
+        };
+
+        let left_limit = layout
+            .control_rect(HudControl::BackdropCycle)
+            .or_else(|| layout.control_rect(HudControl::InspectorButton))
+            .map(|r| r.x - 10.0 * s)
+            .unwrap_or(pill.right() - 120.0 * s);
+        let text_x = pill.x + 12.0 * s;
+        let text_w = (left_limit - text_x).max(40.0 * s);
+        self.draw_text(
+            &status_text,
+            &fmts.small,
+            RectF::new(text_x, pill.y, text_w, pill.h),
+            rgba(0.84, 0.88, 0.96, 0.90 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+
+        // Right side: Backdrop pill, Inspector toggle icon, Zoom % / Fit toggle
+        if let Some(rect) = layout.control_rect(HudControl::BackdropCycle) {
+            let is_hover = hovered == Some(HudControl::BackdropCycle);
+            if is_hover {
+                self.fill_rounded(rect, 5.0 * s, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+            }
+            self.draw_text(
+                state.hud.backdrop.label(),
+                &fmts.small,
+                rect,
+                rgba(0.84, 0.88, 0.96, 0.88 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        if let Some(rect) = layout.control_rect(HudControl::InspectorButton) {
+            let active = state.inspector.open;
+            let is_hover = hovered == Some(HudControl::InspectorButton);
+            if active || is_hover {
+                let fill = if active {
+                    rgba(0.36, 0.78, 0.98, 0.28 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+                };
+                self.fill_rounded(rect, 5.0 * s, fill);
+            }
+            let col = if active {
+                rgba(0.62, 0.92, 1.0, 0.98 * alpha)
+            } else {
+                rgba(0.90, 0.94, 1.0, 0.88 * alpha)
+            };
+            self.draw_top_icon(HudControl::InspectorButton, rect, col, s);
+        }
+
+        if let Some(rect) = layout.control_rect(HudControl::ZoomToggle) {
+            let is_hover = hovered == Some(HudControl::ZoomToggle);
+            let bg = if is_hover {
                 rgba(1.0, 1.0, 1.0, 0.16 * alpha)
             } else {
                 rgba(1.0, 1.0, 1.0, 0.06 * alpha)
             };
-            self.fill_rounded(rect, rect.h * 0.5, bg);
-            if active {
-                self.stroke_rounded(
-                    rect,
-                    rect.h * 0.5,
-                    rgba(0.45, 0.84, 1.0, 0.55 * alpha),
-                    1.0 * s,
-                );
-            }
-
-            let fmt = if ctrl == HudControl::ZoomToggle {
-                &fmts.mono
-            } else if matches!(ctrl, HudControl::PrevImage | HudControl::NextImage) {
-                &fmts.title
-            } else {
-                &fmts.small
-            };
-            let fg = if active {
-                rgba(0.70, 0.95, 1.0, 0.98 * alpha)
-            } else {
-                rgba(0.95, 0.97, 1.0, 0.92 * alpha)
-            };
+            self.fill_rounded(rect, 5.0 * s, bg);
+            let zoom_label = format!("{:.0}%", state.camera.zoom_percent());
             self.draw_text(
-                label,
-                fmt,
+                &zoom_label,
+                &fmts.mono,
                 rect,
-                fg,
+                rgba(0.95, 0.97, 1.0, 0.94 * alpha),
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Left / Right Hover Edge Arrows on Canvas
+    // -----------------------------------------------------------------------
+    fn draw_edge_arrows(&self, layout: &HudLayout, hovered: Option<HudControl>) {
+        let alpha = layout.arrow_opacity;
+        if alpha <= 0.01 {
+            return;
+        }
+        let fmts = self.formats.as_ref().unwrap();
+        for (opt_rect, ctrl, glyph) in [
+            (layout.left_arrow, HudControl::PrevImage, "‹"),
+            (layout.right_arrow, HudControl::NextImage, "›"),
+        ] {
+            if let Some(rect) = opt_rect {
+                let is_hover = hovered == Some(ctrl);
+                if is_hover {
+                    self.fill_rounded(rect, rect.w * 0.5, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+                }
+                self.draw_text(
+                    glyph,
+                    &fmts.title,
+                    rect,
+                    rgba(0.96, 0.98, 1.0, if is_hover { 1.0 } else { 0.84 } * alpha),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                );
+            }
         }
     }
 

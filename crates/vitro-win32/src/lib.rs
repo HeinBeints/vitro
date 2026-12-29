@@ -11,6 +11,8 @@ pub mod file_ops;
 pub mod folder;
 pub mod ipc;
 pub mod register;
+pub mod shell_actions;
+pub mod watcher;
 pub mod window;
 
 use std::path::{Path, PathBuf};
@@ -40,6 +42,11 @@ pub use register::{
     CAPABILITIES_SUBKEY, DEFAULT_APPS_SETTINGS_URI, PRIMARY_EXTENSIONS, PROG_ID,
     REGISTERED_APP_NAME,
 };
+pub use shell_actions::{
+    copy_file_to_clipboard_hdrop, pick_save_as_path, print_file, resolve_export_format,
+    ExportFormat, SaveDialogSelection,
+};
+pub use watcher::ActiveFileWatcher;
 pub use window::{
     detect_windows_version, enable_per_monitor_dpi_v2, post_wake_handle, scale_for_dpi,
     wait_for_events, AppliedBackdrop, CursorShape, HitTestCallback, HitTestRegion, MessageWindow,

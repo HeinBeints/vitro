@@ -587,7 +587,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vitro-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "vitro-core",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "vitro-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "vitro-decode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "ddsfile",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "vitro-gfx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "thiserror",
@@ -644,11 +644,11 @@ dependencies = [
 
 [[package]]
 name = "vitro-trace"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "vitro-win32"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "png",

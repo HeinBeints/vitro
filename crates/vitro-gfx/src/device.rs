@@ -199,7 +199,10 @@ pub fn create_constant_buffer<T: bytemuck::Pod>(
     device: &ID3D11Device,
 ) -> Result<ID3D11Buffer, GfxError> {
     let byte_width = std::mem::size_of::<T>() as u32;
-    debug_assert!(byte_width % 16 == 0, "cbuffer size must be multiple of 16");
+    debug_assert!(
+        byte_width.is_multiple_of(16),
+        "cbuffer size must be multiple of 16"
+    );
 
     let desc = D3D11_BUFFER_DESC {
         ByteWidth: byte_width,

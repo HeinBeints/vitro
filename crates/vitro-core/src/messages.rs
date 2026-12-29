@@ -53,6 +53,16 @@ pub enum AppCommand {
     CopyTextToClipboard { text: String, toast: String },
     /// Read image from Windows clipboard (`Ctrl+V`).
     PasteImageFromClipboard,
+    /// Rotate the active uncompressed image 90° clockwise in memory and re-upload to VRAM.
+    RotateActiveImageCw90,
+    /// Launch Windows Print Pictures wizard for the active image file.
+    PrintActiveFile,
+    /// Copy the active image file as `CF_HDROP` for instant pasting/sharing into any app.
+    ShareActiveFile,
+    /// Open native Windows Save As dialog (copy original or export PNG/JPEG/WebP).
+    SaveOrExportActiveImage,
+    /// Start watching the active image's parent directory for live hot-reload edits.
+    WatchFile { path: PathBuf },
     /// Toggle Win32 `HWND_TOPMOST`.
     SetAlwaysOnTop(bool),
     /// Toggle borderless fullscreen mode.
@@ -109,6 +119,8 @@ pub enum AppEvent {
     },
     /// Warm-standby named-pipe IPC request to open a file path.
     IpcOpenFile { path: PathBuf },
+    /// Active image file was modified on disk (live hot-reload; preserves camera pan/zoom).
+    FileModified { path: PathBuf },
     /// Output monitor HDR capability changed (`WM_DISPLAYCHANGE` / startup).
     DisplayHdrChanged {
         is_hdr: bool,

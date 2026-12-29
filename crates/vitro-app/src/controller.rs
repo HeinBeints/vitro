@@ -17,6 +17,7 @@ pub struct AppController {
     pub current_image: Option<DecodedImage>,
     pub last_cursor_px: [f32; 2],
     pub prefetch_window: usize,
+    pub pending_hot_reload: bool,
 }
 
 impl AppController {
@@ -26,6 +27,7 @@ impl AppController {
             current_image: None,
             last_cursor_px: viewport.center(),
             prefetch_window: 5,
+            pending_hot_reload: false,
         }
     }
 
@@ -178,6 +180,18 @@ impl AppController {
                     cmds.push(AppCommand::RequestRedraw);
                 }
             }
+            Action::RotateCw90 => {
+                cmds.push(AppCommand::RotateActiveImageCw90);
+            }
+            Action::PrintImage => {
+                cmds.push(AppCommand::PrintActiveFile);
+            }
+            Action::ShareImage => {
+                cmds.push(AppCommand::ShareActiveFile);
+            }
+            Action::SaveOrExportImage => {
+                cmds.push(AppCommand::SaveOrExportActiveImage);
+            }
             Action::TogglePlayPause => {
                 if self
                     .state
@@ -295,8 +309,24 @@ impl AppController {
                     return cmds;
                 }
                 let is_first = self.current_image.is_none();
-                self.state.on_image_loaded(&image, true);
+                let preserve_camera = self.pending_hot_reload;
+                self.pending_hot_reload = false;
+                if preserve_camera {
+                    let meta = vitro_core::ActiveImageMeta::from_decoded(&image);
+                    self.state.inspector.configure_for_image(
+                        meta.mip_count,
+                        meta.is_hdr,
+                        self.state.monitor_is_hdr,
+                    );
+                    self.state.active_image = Some(meta);
+                    self.state
+                        .hud
+                        .show_toast("Reloaded modified file", ToastKind::Info);
+                } else {
+                    self.state.on_image_loaded(&image, true);
+                }
                 let opened_inspector = self.state.inspector.open;
+                let source_path = image.source_path.clone();
                 self.current_image = Some(*image);
                 self.update_cursor_probe(self.last_cursor_px);
 
@@ -307,6 +337,9 @@ impl AppController {
                     if let Some(path) = self.state.folder.current_path().map(PathBuf::from) {
                         cmds.push(AppCommand::ScanFolder { active_file: path });
                     }
+                }
+                if let Some(path) = source_path {
+                    cmds.push(AppCommand::WatchFile { path });
                 }
                 cmds.push(AppCommand::RequestRedraw);
             }
@@ -431,7 +464,28 @@ impl AppController {
                     priority: DecodePriority::Immediate,
                     load_exif: self.state.inspector.open,
                 });
-                cmds.push(AppCommand::ScanFolder { active_file: path });
+                cmds.push(AppCommand::ScanFolder {
+                    active_file: path.clone(),
+                });
+                cmds.push(AppCommand::WatchFile { path });
+            }
+            AppEvent::FileModified { path } => {
+                let is_active = self
+                    .state
+                    .active_image
+                    .as_ref()
+                    .and_then(|m| m.source_path.as_deref())
+                    .is_some_and(|p| p == path.as_path());
+                if is_active {
+                    let gen = self.state.folder.bump_generation();
+                    self.pending_hot_reload = true;
+                    cmds.push(AppCommand::DecodeFile {
+                        path,
+                        generation: gen,
+                        priority: DecodePriority::Immediate,
+                        load_exif: self.state.inspector.open,
+                    });
+                }
             }
             AppEvent::DisplayHdrChanged { is_hdr, .. } => {
                 self.state.monitor_is_hdr = is_hdr;

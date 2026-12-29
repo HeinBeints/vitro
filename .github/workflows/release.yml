@@ -1,0 +1,275 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+            msvc_arch: amd64
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+            msvc_arch: amd64_arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC cross-compilation environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ('${{ inputs.tag }}' -ne '') { '${{ inputs.tag }}' } else { $env:GITHUB_REF_NAME }
+          $version = $tag.TrimStart('v')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build release binary (${{ matrix.target }})
+        run: cargo build --release --locked --package vitro-app --bin vitro --target ${{ matrix.target }}
+
+      - name: Package portable .exe and .zip artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $target = '${{ matrix.target }}'
+          $tag    = '${{ steps.meta.outputs.tag }}'
+          $exeSrc = "target/$target/release/vitro.exe"
+          if (-not (Test-Path $exeSrc)) {
+            throw "Expected release binary not found at $exeSrc"
+          }
+
+          $sizeBytes = (Get-Item $exeSrc).Length
+          $sizeMb = [math]::Round($sizeBytes / 1MB, 3)
+          $maxBytes = [int64](4.5 * 1MB)
+          Write-Host "Built $exeSrc -> $sizeMb MB ($sizeBytes bytes)"
+          if ($sizeBytes -gt $maxBytes) {
+            throw "Release binary ($target) exceeds 4.5 MB gate: $sizeMb MB ($sizeBytes bytes)."
+          }
+
+          $distDir  = 'dist'
+          $stageDir = Join-Path $distDir "stage-$target"
+          New-Item -ItemType Directory -Force -Path $distDir, $stageDir | Out-Null
+
+          $standaloneName = "vitro-$tag-$target.exe"
+          $zipName        = "vitro-$tag-$target.zip"
+
+          Copy-Item -Path $exeSrc -Destination (Join-Path $distDir $standaloneName) -Force
+          Copy-Item -Path $exeSrc -Destination (Join-Path $stageDir 'vitro.exe') -Force
+          foreach ($doc in @('LICENSE-MIT', 'LICENSE-APACHE', 'README.md')) {
+            if (Test-Path $doc) {
+              Copy-Item -Path $doc -Destination (Join-Path $stageDir $doc) -Force
+            }
+          }
+
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath (Join-Path $distDir $zipName) -CompressionLevel Optimal -Force
+          Remove-Item -Path $stageDir -Recurse -Force
+
+          Write-Host "Packaged $standaloneName and $zipName"
+
+      - name: Upload target release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/vitro-*.exe
+            dist/vitro-*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Checksums, Package Manifests & GitHub Release
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & update Scoop/Winget manifests
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag     = if ('${{ inputs.tag }}' -ne '') { '${{ inputs.tag }}' } else { $env:GITHUB_REF_NAME }
+          $version = $tag.TrimStart('v')
+          $repo    = $env:GITHUB_REPOSITORY
+          $baseUrl = "https://github.com/$repo/releases/download/$tag"
+
+          $files = Get-ChildItem -Path 'dist' -File |
+            Where-Object { $_.Extension -in @('.exe', '.zip') } |
+            Sort-Object Name
+
+          if ($files.Count -eq 0) {
+            throw 'No release artifacts found in dist/'
+          }
+
+          $checksumLines = New-Object System.Collections.Generic.List[string]
+          $hashMap = @{}
+          $sizeRows = New-Object System.Collections.Generic.List[string]
+
+          foreach ($f in $files) {
+            $hashLower = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hashMap[$f.Name] = $hashLower
+            $checksumLines.Add("$hashLower  $($f.Name)")
+            $mb = [math]::Round($f.Length / 1MB, 3)
+            $sizeRows.Add("| ``$($f.Name)`` | $mb MB | ``$hashLower`` |")
+          }
+
+          $checksumPath = Join-Path (Resolve-Path 'dist').Path 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllLines($checksumPath, $checksumLines, (New-Object System.Text.UTF8Encoding($false)))
+
+          $x64Zip   = "vitro-$tag-x86_64-pc-windows-msvc.zip"
+          $arm64Zip = "vitro-$tag-aarch64-pc-windows-msvc.zip"
+          if (-not $hashMap.ContainsKey($x64Zip) -or -not $hashMap.ContainsKey($arm64Zip)) {
+            throw "Missing expected zip artifacts ($x64Zip / $arm64Zip)."
+          }
+
+          $x64HashLower   = $hashMap[$x64Zip]
+          $arm64HashLower = $hashMap[$arm64Zip]
+          $x64HashUpper   = $x64HashLower.ToUpperInvariant()
+          $arm64HashUpper = $arm64HashLower.ToUpperInvariant()
+
+          $pkgOut = 'dist/packaging'
+          New-Item -ItemType Directory -Force -Path $pkgOut | Out-Null
+
+          # Update Scoop manifest
+          $scoop = Get-Content -Raw -Path 'packaging/scoop/vitro.json' | ConvertFrom-Json
+          $scoop.version = $version
+          $scoop.homepage = "https://github.com/$repo"
+          $scoop.architecture.'64bit'.url  = "$baseUrl/$x64Zip"
+          $scoop.architecture.'64bit'.hash = $x64HashLower
+          $scoop.architecture.arm64.url    = "$baseUrl/$arm64Zip"
+          $scoop.architecture.arm64.hash   = $arm64HashLower
+          $scoop.autoupdate.architecture.'64bit'.url = "https://github.com/$repo/releases/download/v`$version/vitro-v`$version-x86_64-pc-windows-msvc.zip"
+          $scoop.autoupdate.architecture.arm64.url   = "https://github.com/$repo/releases/download/v`$version/vitro-v`$version-aarch64-pc-windows-msvc.zip"
+
+          $scoopJson = $scoop | ConvertTo-Json -Depth 10
+          $scoopOutPath = Join-Path $pkgOut 'vitro.scoop.json'
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $pkgOut).Path 'vitro.scoop.json'), $scoopJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          $null = Get-Content -Raw -Path $scoopOutPath | ConvertFrom-Json
+
+          # Update Winget manifest
+          $wingetRaw = Get-Content -Raw -Path 'packaging/winget/vitro.yaml'
+          $wingetUpdated = $wingetRaw `
+            -replace '(?m)^PackageVersion:\s*.*$', "PackageVersion: $version" `
+            -replace '(?m)^PublisherUrl:\s*.*$', "PublisherUrl: https://github.com/$repo" `
+            -replace '(?m)^PublisherSupportUrl:\s*.*$', "PublisherSupportUrl: https://github.com/$repo/issues" `
+            -replace '(?m)^PackageUrl:\s*.*$', "PackageUrl: https://github.com/$repo" `
+            -replace '(?m)^LicenseUrl:\s*.*$', "LicenseUrl: https://github.com/$repo/blob/main/LICENSE-MIT" `
+            -replace '(?m)^ReleaseNotesUrl:\s*.*$', "ReleaseNotesUrl: https://github.com/$repo/releases/tag/$tag" `
+            -replace '(?ms)(-\s*Architecture:\s*x64\s+InstallerUrl:\s*)[^\r\n]+(\s+InstallerSha256:\s*)[^\r\n]+', "`${1}$baseUrl/$x64Zip`${2}$x64HashUpper" `
+            -replace '(?ms)(-\s*Architecture:\s*arm64\s+InstallerUrl:\s*)[^\r\n]+(\s+InstallerSha256:\s*)[^\r\n]+', "`${1}$baseUrl/$arm64Zip`${2}$arm64HashUpper"
+
+          $wingetOutPath = Join-Path $pkgOut 'vitro.winget.yaml'
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $pkgOut).Path 'vitro.winget.yaml'), $wingetUpdated, (New-Object System.Text.UTF8Encoding($false)))
+
+          # Generate release body
+          $notes = @(
+            "## Vitro $tag"
+            ''
+            '### Release Artifacts & SHA-256 Checksums'
+            ''
+            '| File | Size | SHA-256 |'
+            '|---|---:|---|'
+          ) + $sizeRows + @(
+            ''
+            '### Quick Start'
+            ''
+            '```powershell'
+            '# Download portable vitro.exe or extract the zip, then register without admin (HKCU):'
+            '.\vitro.exe --register --open-settings'
+            ''
+            '# Measure your cold-start microsecond breakdown:'
+            '.\vitro.exe --trace-startup --trace-exit path\to\image.png'
+            '```'
+            ''
+            '> **Transparency Note:** These binaries are built deterministically in public GitHub Actions.'
+            '> Verify hashes against `SHA256SUMS.txt` or inspect hashes on VirusTotal before running.'
+          )
+
+          $notesPath = Join-Path (Resolve-Path 'dist').Path 'RELEASE_NOTES.md'
+          [System.IO.File]::WriteAllLines($notesPath, $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload updated package manifests as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: updated-package-manifests
+          path: |
+            dist/SHA256SUMS.txt
+            dist/packaging/vitro.scoop.json
+            dist/packaging/vitro.winget.yaml
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package.outputs.tag }}
+          name: Vitro ${{ steps.package.outputs.tag }}
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(steps.package.outputs.tag, '-') }}
+          files: |
+            dist/vitro-*.exe
+            dist/vitro-*.zip
+            dist/SHA256SUMS.txt
+            dist/packaging/vitro.scoop.json
+            dist/packaging/vitro.winget.yaml
+
+      - name: Submit updated Winget package PR (when WINGET_TOKEN is configured)
+        if: startsWith(github.ref, 'refs/tags/v') && env.WINGET_TOKEN != ''
+        uses: vedantmgoyal9/winget-releaser@main
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        with:
+          identifier: Vitro.Vitro
+          version: ${{ steps.package.outputs.version }}
+          installers-regex: '\.zip$'
+          token: ${{ secrets.WINGET_TOKEN }}

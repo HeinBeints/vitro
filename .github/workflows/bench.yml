@@ -1,0 +1,166 @@
+name: Benchmarks
+
+on:
+  schedule:
+    # Nightly at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      run_startup_smoke:
+        description: 'Run headless WARP startup trace smoke benchmark'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  decode-and-size-bench:
+    name: Decode Microbenchmarks & Binary Size Report
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-bench
+
+      - name: Build release binary & record footprint
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'bench-report' | Out-Null
+
+          cargo build --release --locked --package vitro-app --bin vitro
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exePath = 'target/release/vitro.exe'
+          if (-not (Test-Path $exePath)) {
+            throw "Release binary not found at $exePath"
+          }
+
+          $file      = Get-Item $exePath
+          $bytes     = $file.Length
+          $mb        = [math]::Round($bytes / 1MB, 3)
+          $goalBytes = [int64](4.0 * 1MB)
+          $maxBytes  = [int64](4.5 * 1MB)
+
+          $report = [ordered]@{
+            timestamp_utc  = (Get-Date).ToUniversalTime().ToString('o')
+            git_sha        = $env:GITHUB_SHA
+            binary_name    = $file.Name
+            size_bytes     = $bytes
+            size_mb        = $mb
+            goal_mb        = 4.0
+            hard_gate_mb   = 4.5
+            within_goal    = ($bytes -le $goalBytes)
+            within_gate    = ($bytes -le $maxBytes)
+          }
+
+          $report | ConvertTo-Json -Depth 4 | Out-File -FilePath 'bench-report/binary-size.json' -Encoding utf8
+          Write-Host "Binary footprint: $mb MB ($bytes bytes)"
+
+      - name: Run decode microbenchmarks (vitro-decode / decode_bench)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $logPath = 'bench-report/decode-bench.txt'
+          cargo bench -p vitro-decode --bench decode_bench 2>&1 | Tee-Object -FilePath $logPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run headless WARP startup trace smoke benchmark
+        if: github.event_name == 'schedule' || inputs.run_startup_smoke != false
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $exePath = 'target/release/vitro.exe'
+          if (-not (Test-Path $exePath)) {
+            Write-Host 'Skipping startup smoke check: target/release/vitro.exe not present.'
+            exit 0
+          }
+          if (Test-Path 'benches/startup_race.ps1') {
+            & .\benches\startup_race.ps1 `
+              -VitroExe $exePath `
+              -ForceWarp `
+              -ColdRuns 5 `
+              -WarmRuns 0 `
+              -SkipCompetitors `
+              -OutputMarkdown 'bench-report/startup-smoke.md' `
+              -OutputJson 'bench-report/startup-smoke.json' 2>&1 | Tee-Object -FilePath 'bench-report/startup-smoke.log'
+            if (-not $?) {
+              Write-Host '::warning::Headless WARP startup smoke benchmark reported an error (inspect startup-smoke.log).'
+            }
+          }
+
+      - name: Publish Markdown benchmark summary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $size = Get-Content -Raw -Path 'bench-report/binary-size.json' | ConvertFrom-Json
+          $sizeStatus = if ($size.within_goal) {
+            'PASS (<= 4.0 MB goal)'
+          } elseif ($size.within_gate) {
+            'WARN (> 4.0 MB goal, <= 4.5 MB ceiling)'
+          } else {
+            'FAIL (> 4.5 MB ceiling)'
+          }
+
+          $lines = New-Object System.Collections.Generic.List[string]
+          $lines.Add('## Vitro Nightly Benchmark & Footprint Report')
+          $lines.Add('')
+          $lines.Add("- **Commit:** ``$($size.git_sha)``")
+          $lines.Add("- **Timestamp (UTC):** $($size.timestamp_utc)")
+          $lines.Add('')
+          $lines.Add('### Binary Footprint')
+          $lines.Add('')
+          $lines.Add('| Binary | Size (MB) | Size (Bytes) | Status |')
+          $lines.Add('|---|---:|---:|---|')
+          $lines.Add("| ``$($size.binary_name)`` | **$($size.size_mb) MB** | $($size.size_bytes) | $sizeStatus |")
+          $lines.Add('')
+
+          if (Test-Path 'bench-report/decode-bench.txt') {
+            $benchLines = Get-Content -Path 'bench-report/decode-bench.txt' |
+              Where-Object { $_ -match 'time:\s+\[|bench:|ns/iter|MP/s|Benchmarking ' } |
+              Select-Object -First 60
+            $lines.Add('### Decode Microbenchmarks (`cargo bench -p vitro-decode --bench decode_bench`)')
+            $lines.Add('')
+            if ($benchLines) {
+              $lines.Add('```text')
+              foreach ($bl in $benchLines) { $lines.Add($bl) }
+              $lines.Add('```')
+            } else {
+              $lines.Add('_No benchmark timing rows emitted._')
+            }
+            $lines.Add('')
+          }
+
+          if (Test-Path 'bench-report/startup-smoke.md') {
+            $lines.Add('### Headless WARP Startup Smoke Run')
+            $lines.Add('')
+            $lines.Add((Get-Content -Raw -Path 'bench-report/startup-smoke.md'))
+          }
+
+          $summaryText = $lines -join "`n"
+          $summaryText | Out-File -FilePath 'bench-report/summary.md' -Encoding utf8
+          $summaryText | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          if (-not $size.within_gate) {
+            throw "Nightly binary size regression: $($size.size_mb) MB exceeds 4.5 MB hard ceiling."
+          }
+
+      - name: Upload benchmark report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-bench-report-${{ github.run_number }}
+          path: bench-report/
+          retention-days: 90

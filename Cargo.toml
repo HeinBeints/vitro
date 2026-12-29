@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vitro-trace",
+    "crates/vitro-core",
+    "crates/vitro-decode",
+    "crates/vitro-win32",
+    "crates/vitro-gfx",
+    "crates/vitro-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Vitro Contributors"]
+
+[workspace.dependencies]
+# Internal workspace crates
+vitro-trace = { path = "crates/vitro-trace" }
+vitro-core = { path = "crates/vitro-core" }
+vitro-decode = { path = "crates/vitro-decode" }
+vitro-win32 = { path = "crates/vitro-win32" }
+vitro-gfx = { path = "crates/vitro-gfx" }
+
+# Pure-Rust + Win32 dependencies (ZERO C/C++/CMake/NASM dependencies)
+windows = "0.58"
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+thiserror = "2"
+bytemuck = { version = "1", features = ["derive"] }
+memmap2 = "0.9"
+
+# Tier 1 pure-Rust SIMD image decoders
+zune-core = "0.5"
+zune-jpeg = "0.5"
+zune-png = "0.5"
+png = "0.17"
+gif = "0.13"
+image-webp = "0.2"
+
+# Tier 3 lazy GPU/HDR texture & EXIF decoders (pure Rust)
+exr = "1.73"
+zune-hdr = "0.5"
+ddsfile = "0.5"
+ktx2 = "0.4"
+kamadak-exif = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.vitro-win32]
+opt-level = "z"
+
+[profile.release.package.vitro-gfx]
+opt-level = "z"
+
+[profile.release.package.vitro-app]
+opt-level = "z"

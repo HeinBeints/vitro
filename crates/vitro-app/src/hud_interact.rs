@@ -1,0 +1,238 @@
+//! Interactive HUD button clicks, EV/Gamma slider dragging, cursor shape mapping,
+//! and Win32 `WM_NCHITTEST` region resolution connecting `vitro-gfx` and `vitro-win32`.
+
+use vitro_core::{AppCommand, ChannelMode, InspectorState, ToastKind};
+use vitro_gfx::{HudControl, HudHit, HudLayout};
+use vitro_win32::{CursorShape, HitTestRegion};
+
+use crate::controller::AppController;
+use crate::shortcuts::Action;
+
+/// Which inspector glass slider is currently captured by a left-button drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSlider {
+    Ev,
+    Gamma,
+}
+
+/// Side effect handled directly by the windowing/OS shell rather than [`AppController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudWindowEffect {
+    None,
+    Minimize,
+    ToggleMaximize,
+    Close,
+    StartSystemMove,
+    RegisterDefaultApp,
+}
+
+/// Maps a [`HudLayout`] hit at client `(x, y)` into a Win32 `WM_NCHITTEST` region.
+///
+/// The top glass pill's empty background behaves as a native caption bar so dragging
+/// the pill supports Windows 11 Aero Snap and Snap Assist, while individual buttons
+/// and the Inspector drawer remain interactive client controls.
+pub fn hit_test_region_for_layout(layout: &HudLayout, x: i32, y: i32) -> HitTestRegion {
+    match layout.hit_test(x as f32, y as f32) {
+        Some(hit) => match hit.control {
+            HudControl::TopBarBackground => HitTestRegion::Caption,
+            _ => HitTestRegion::Client,
+        },
+        None => HitTestRegion::Client,
+    }
+}
+
+/// Selects an appropriate native Win32 cursor shape for the hovered HUD control.
+pub fn cursor_for_hud_control(control: Option<HudControl>, dragging_canvas: bool) -> CursorShape {
+    if dragging_canvas {
+        return CursorShape::Move;
+    }
+    match control {
+        None => CursorShape::Arrow,
+        Some(
+            HudControl::TopBarBackground
+            | HudControl::BottomBarBackground
+            | HudControl::InspectorDrawerBackground,
+        ) => CursorShape::Arrow,
+        Some(HudControl::EvSlider | HudControl::GammaSlider) => CursorShape::ResizeHorizontal,
+        Some(_) => CursorShape::Hand,
+    }
+}
+
+/// Applies normalized slider progress `t in [0.0, 1.0]` to EV (`-8..+8`) or Gamma (`0.2..3.0`).
+pub fn apply_slider_value(
+    controller: &mut AppController,
+    slider: ActiveSlider,
+    t: f32,
+) -> Vec<AppCommand> {
+    let t = t.clamp(0.0, 1.0);
+    let mut cmds = Vec::new();
+    match slider {
+        ActiveSlider::Ev => {
+            let ev = InspectorState::MIN_EV + t * (InspectorState::MAX_EV - InspectorState::MIN_EV);
+            // Snap gently to exact 0.0 near center detent
+            let snapped = if ev.abs() < 0.18 {
+                0.0
+            } else {
+                (ev * 20.0).round() / 20.0
+            };
+            controller.state.inspector.set_ev(snapped);
+            if controller.state.inspector.open {
+                cmds.push(AppCommand::ComputeHistogram {
+                    generation: controller.state.folder.generation(),
+                });
+            }
+        }
+        ActiveSlider::Gamma => {
+            let gamma = InspectorState::MIN_GAMMA
+                + t * (InspectorState::MAX_GAMMA - InspectorState::MIN_GAMMA);
+            let snapped = if (gamma - 1.0).abs() < 0.05 {
+                1.0
+            } else {
+                (gamma * 20.0).round() / 20.0
+            };
+            controller.state.inspector.set_gamma(snapped);
+            if controller.state.inspector.open {
+                cmds.push(AppCommand::ComputeHistogram {
+                    generation: controller.state.folder.generation(),
+                });
+            }
+        }
+    }
+    cmds.push(AppCommand::RequestRedraw);
+    cmds
+}
+
+/// Handles a left mouse click on a hit-tested [`HudHit`].
+/// Returns `(commands, active_slider_capture, window_effect)`.
+pub fn handle_hud_click(
+    controller: &mut AppController,
+    hit: HudHit,
+) -> (Vec<AppCommand>, Option<ActiveSlider>, HudWindowEffect) {
+    match hit.control {
+        HudControl::TopBarBackground => (Vec::new(), None, HudWindowEffect::StartSystemMove),
+        HudControl::BottomBarBackground | HudControl::InspectorDrawerBackground => {
+            (Vec::new(), None, HudWindowEffect::None)
+        }
+        HudControl::PinButton => (
+            controller.dispatch_action(Action::TogglePin),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::InspectorButton => (
+            controller.dispatch_action(Action::ToggleInspector),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::MinimizeButton => (Vec::new(), None, HudWindowEffect::Minimize),
+        HudControl::MaximizeButton => (Vec::new(), None, HudWindowEffect::ToggleMaximize),
+        HudControl::CloseButton => (Vec::new(), None, HudWindowEffect::Close),
+        HudControl::PrevImage => (
+            controller.dispatch_action(Action::PrevImage),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::NextImage => (
+            controller.dispatch_action(Action::NextImage),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::ZoomToggle => (
+            controller.dispatch_action(Action::ToggleFitActual),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::BackdropCycle => (
+            controller.dispatch_action(Action::CycleBackdrop),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::ChannelCycle => {
+            let next = match controller.state.inspector.channel_mode {
+                ChannelMode::Rgb => ChannelMode::Red,
+                ChannelMode::Red => ChannelMode::Green,
+                ChannelMode::Green => ChannelMode::Blue,
+                ChannelMode::Blue => ChannelMode::Alpha,
+                ChannelMode::Alpha => ChannelMode::Luma,
+                ChannelMode::Luma => ChannelMode::Rgb,
+            };
+            controller.state.inspector.initialized = true;
+            controller.state.inspector.channel_mode = next;
+            controller
+                .state
+                .hud
+                .show_toast(format!("Channel: {}", next.label()), ToastKind::Info);
+            (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
+        HudControl::RegisterDefault => (Vec::new(), None, HudWindowEffect::RegisterDefaultApp),
+        HudControl::ResetInspector => {
+            let mut cmds = controller.dispatch_action(Action::ResetInspector);
+            if controller.state.inspector.open {
+                cmds.push(AppCommand::ComputeHistogram {
+                    generation: controller.state.folder.generation(),
+                });
+            }
+            (cmds, None, HudWindowEffect::None)
+        }
+        HudControl::ChannelPill(ch) => {
+            let cmds = if ch == ChannelMode::Rgb {
+                controller.state.inspector.initialized = true;
+                controller.state.inspector.channel_mode = ChannelMode::Rgb;
+                vec![AppCommand::RequestRedraw]
+            } else {
+                controller.dispatch_action(Action::ToggleChannel(ch))
+            };
+            (cmds, None, HudWindowEffect::None)
+        }
+        HudControl::EvSlider => {
+            let cmds = apply_slider_value(controller, ActiveSlider::Ev, hit.slider_t);
+            (cmds, Some(ActiveSlider::Ev), HudWindowEffect::None)
+        }
+        HudControl::GammaSlider => {
+            let cmds = apply_slider_value(controller, ActiveSlider::Gamma, hit.slider_t);
+            (cmds, Some(ActiveSlider::Gamma), HudWindowEffect::None)
+        }
+        HudControl::ToneMapPill(tm) => {
+            controller.state.inspector.initialized = true;
+            controller.state.inspector.tone_map = tm;
+            let mut cmds = vec![AppCommand::RequestRedraw];
+            if controller.state.inspector.open {
+                cmds.push(AppCommand::ComputeHistogram {
+                    generation: controller.state.folder.generation(),
+                });
+            }
+            (cmds, None, HudWindowEffect::None)
+        }
+        HudControl::MipPrev => (
+            controller.dispatch_action(Action::PrevMipLevel),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::MipNext => (
+            controller.dispatch_action(Action::NextMipLevel),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::TilingToggle => (
+            controller.dispatch_action(Action::ToggleTiling3x3),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::PixelGridToggle => {
+            let current = controller
+                .state
+                .inspector
+                .effective_pixel_grid(controller.state.camera.zoom());
+            controller.state.inspector.initialized = true;
+            controller.state.inspector.force_pixel_grid = Some(!current);
+            controller.state.hud.show_toast(
+                if !current {
+                    "Pixel Grid: ON"
+                } else {
+                    "Pixel Grid: OFF"
+                },
+                ToastKind::Info,
+            );
+            (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
+    }
+}

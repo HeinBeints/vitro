@@ -1,0 +1,1324 @@
+//! Phase 1 Lazy Direct2D 1.1 & DirectWrite HUD Overlay Renderer.
+//!
+//! Renders razor-sharp typography (`Segoe UI Variable Text` / `Segoe UI` fallback,
+//! `Cascadia Mono` / `Consolas` tabular digits), vector icons, interactive pill
+//! highlights, EV/Gamma glass sliders, live GPU RGB+Luma histogram curves,
+//! cursor pixel probes, and EXIF metadata directly onto the DXGI backbuffer.
+
+use vitro_core::{AppState, ChannelMode, HistogramData, ToastKind, ToneMapMode};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
+
+use crate::glass_hud::{HudControl, HudLayout, RectF};
+use crate::GfxError;
+
+struct CachedFormats {
+    dpi_scale: f32,
+    title: IDWriteTextFormat,
+    body: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    mono: IDWriteTextFormat,
+}
+
+/// Phase 1 lazy-initialized Direct2D 1.1 + DirectWrite overlay renderer.
+pub struct D2dOverlay {
+    factory: ID2D1Factory1,
+    _d2d_device: ID2D1Device,
+    ctx: ID2D1DeviceContext,
+    dwrite: IDWriteFactory,
+    ui_font_family: Vec<u16>,
+    mono_font_family: Vec<u16>,
+    formats: Option<CachedFormats>,
+    target_bitmap: Option<ID2D1Bitmap1>,
+    brush: ID2D1SolidColorBrush,
+}
+
+impl D2dOverlay {
+    pub fn new(dxgi_device: &IDXGIDevice) -> Result<Self, GfxError> {
+        let _span = vitro_trace::span("gfx", "D2dOverlay::new");
+
+        let factory: ID2D1Factory1 = unsafe {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                .map_err(|e| GfxError::DeviceInit(format!("D2D1CreateFactory failed: {e}")))?
+        };
+        let d2d_device = unsafe {
+            factory.CreateDevice(dxgi_device).map_err(|e| {
+                GfxError::DeviceInit(format!("ID2D1Factory1::CreateDevice failed: {e}"))
+            })?
+        };
+        let ctx = unsafe {
+            d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| GfxError::DeviceInit(format!("CreateDeviceContext failed: {e}")))?
+        };
+        unsafe {
+            ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            // Grayscale AA is mandatory for crisp text over transparent/Acrylic glass surfaces.
+            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+
+        let dwrite: IDWriteFactory = unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| GfxError::DeviceInit(format!("DWriteCreateFactory failed: {e}")))?
+        };
+
+        let ui_font_family = select_font_family(&dwrite, &["Segoe UI Variable Text", "Segoe UI"]);
+        let mono_font_family = select_font_family(&dwrite, &["Cascadia Mono", "Consolas"]);
+
+        let white = rgba(1.0, 1.0, 1.0, 1.0);
+        let brush = unsafe {
+            ctx.CreateSolidColorBrush(&white, None)
+                .map_err(|e| GfxError::DeviceInit(format!("CreateSolidColorBrush failed: {e}")))?
+        };
+
+        Ok(Self {
+            factory,
+            _d2d_device: d2d_device,
+            ctx,
+            dwrite,
+            ui_font_family,
+            mono_font_family,
+            formats: None,
+            target_bitmap: None,
+            brush,
+        })
+    }
+
+    /// Releases the bound DXGI target bitmap — MUST be called before `SwapChain::ResizeBuffers`.
+    pub fn release_target(&mut self) {
+        unsafe {
+            self.ctx.SetTarget(None);
+        }
+        self.target_bitmap = None;
+    }
+
+    fn ensure_target(
+        &mut self,
+        surface: &IDXGISurface,
+        format: DXGI_FORMAT,
+    ) -> Result<(), GfxError> {
+        if self.target_bitmap.is_some() {
+            return Ok(());
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let bmp = unsafe {
+            self.ctx
+                .CreateBitmapFromDxgiSurface(surface, Some(&props))
+                .map_err(|e| GfxError::Render(format!("CreateBitmapFromDxgiSurface failed: {e}")))?
+        };
+        unsafe {
+            self.ctx.SetTarget(&bmp);
+        }
+        self.target_bitmap = Some(bmp);
+        Ok(())
+    }
+
+    fn ensure_formats(&mut self, dpi_scale: f32) -> Result<(), GfxError> {
+        if let Some(fmt) = &self.formats {
+            if (fmt.dpi_scale - dpi_scale).abs() < 1e-3 {
+                return Ok(());
+            }
+        }
+        let title = create_text_format(
+            &self.dwrite,
+            &self.ui_font_family,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            13.0 * dpi_scale,
+            true,
+        )?;
+        let body = create_text_format(
+            &self.dwrite,
+            &self.ui_font_family,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            11.5 * dpi_scale,
+            true,
+        )?;
+        let small = create_text_format(
+            &self.dwrite,
+            &self.ui_font_family,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            10.5 * dpi_scale,
+            false,
+        )?;
+        let mono = create_text_format(
+            &self.dwrite,
+            &self.mono_font_family,
+            DWRITE_FONT_WEIGHT_REGULAR,
+            11.0 * dpi_scale,
+            true,
+        )?;
+
+        self.formats = Some(CachedFormats {
+            dpi_scale,
+            title,
+            body,
+            small,
+            mono,
+        });
+        Ok(())
+    }
+
+    /// Renders all crisp typography, icons, active badges, sliders, and GPU histogram curves.
+    pub fn render(
+        &mut self,
+        surface: &IDXGISurface,
+        format: DXGI_FORMAT,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) -> Result<(), GfxError> {
+        if !layout.has_visible_glass() {
+            return Ok(());
+        }
+
+        let _span = vitro_trace::span("gfx", "D2dOverlay::render");
+        self.ensure_target(surface, format)?;
+        self.ensure_formats(layout.dpi_scale)?;
+
+        unsafe {
+            self.ctx.BeginDraw();
+        }
+
+        if let Some(pill) = layout.top_pill {
+            self.draw_top_pill(pill, layout.top_pill_opacity, state, layout, hovered);
+        }
+        if let Some(pill) = layout.bottom_pill {
+            self.draw_bottom_pill(pill, layout.bottom_pill_opacity, state, layout, hovered);
+        }
+        if let (Some(pill), Some(toast)) = (layout.toast_pill, &state.hud.active_toast) {
+            self.draw_toast(
+                pill,
+                layout.toast_opacity,
+                toast.kind,
+                &toast.text,
+                layout.dpi_scale,
+            );
+        }
+        if let Some(drawer) = layout.inspector_drawer {
+            self.draw_inspector_drawer(drawer, layout.inspector_opacity, state, layout, hovered);
+        }
+
+        unsafe {
+            self.ctx
+                .EndDraw(None, None)
+                .map_err(|e| GfxError::Render(format!("D2D EndDraw failed: {e}")))?;
+        }
+
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Top Floating Glass Pill
+    // -----------------------------------------------------------------------
+    fn draw_top_pill(
+        &self,
+        pill: RectF,
+        alpha: f32,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
+        let fmts = self.formats.as_ref().unwrap();
+
+        let filename = state
+            .active_image
+            .as_ref()
+            .and_then(|m| m.source_path.as_ref())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Vitro".to_string());
+
+        let meta_badge = if let Some(m) = &state.active_image {
+            let idx_str = match (state.folder.current_index(), state.folder.len()) {
+                (Some(i), n) if n > 1 => format!("  ·  [{} / {}]", i + 1, n),
+                _ => String::new(),
+            };
+            format!(
+                "{}  ·  {}×{}{idx_str}",
+                m.container.display_name(),
+                m.width,
+                m.height
+            )
+        } else {
+            "Drop an image or Ctrl+V to open".to_string()
+        };
+
+        // Compute available text width left of the Pin button
+        let right_limit = layout
+            .control_rect(HudControl::PinButton)
+            .map(|r| r.x - 10.0 * s)
+            .unwrap_or(pill.right() - 16.0 * s);
+
+        let text_x = pill.x + 14.0 * s;
+        let text_w = (right_limit - text_x).max(40.0 * s);
+
+        // Split title & metadata cleanly inside the pill
+        let title_w = (text_w * 0.56).min(360.0 * s);
+        let title_rect = RectF::new(text_x, pill.y, title_w, pill.h);
+        self.draw_text(
+            &filename,
+            &fmts.title,
+            title_rect,
+            rgba(0.96, 0.97, 1.0, 0.96 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+
+        let meta_x = text_x + title_w + 8.0 * s;
+        let meta_w = (right_limit - meta_x).max(0.0);
+        if meta_w > 48.0 * s {
+            self.draw_text(
+                &meta_badge,
+                &fmts.small,
+                RectF::new(meta_x, pill.y, meta_w, pill.h),
+                rgba(0.76, 0.80, 0.88, 0.82 * alpha),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        // Action & window buttons
+        let buttons = [
+            (HudControl::PinButton, state.hud.pinned_on_top, false),
+            (HudControl::InspectorButton, state.inspector.open, false),
+            (HudControl::MinimizeButton, false, false),
+            (HudControl::MaximizeButton, state.hud.fullscreen, false),
+            (HudControl::CloseButton, false, true),
+        ];
+
+        for (ctrl, active, is_close) in buttons {
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let is_hover = hovered == Some(ctrl);
+            if active || is_hover {
+                let fill = if is_close && is_hover {
+                    rgba(0.88, 0.22, 0.28, 0.80 * alpha)
+                } else if active {
+                    rgba(0.36, 0.78, 0.98, 0.28 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+                };
+                self.fill_rounded(rect, 7.0 * s, fill);
+                if active {
+                    self.stroke_rounded(
+                        rect,
+                        7.0 * s,
+                        rgba(0.45, 0.84, 1.0, 0.55 * alpha),
+                        1.0 * s,
+                    );
+                }
+            }
+
+            let icon_col = if active {
+                rgba(0.62, 0.92, 1.0, 0.98 * alpha)
+            } else {
+                rgba(0.94, 0.96, 1.0, 0.90 * alpha)
+            };
+            self.draw_top_icon(ctrl, rect, icon_col, s);
+        }
+    }
+
+    fn draw_top_icon(&self, ctrl: HudControl, r: RectF, color: D2D1_COLOR_F, s: f32) {
+        let cx = r.x + r.w * 0.5;
+        let cy = r.y + r.h * 0.5;
+        let stroke = (1.35 * s).max(1.0);
+        unsafe {
+            self.brush.SetColor(&color);
+        }
+        match ctrl {
+            HudControl::MinimizeButton => {
+                self.draw_line(cx - 5.0 * s, cy, cx + 5.0 * s, cy, stroke);
+            }
+            HudControl::MaximizeButton => {
+                let box_r = RectF::new(cx - 4.5 * s, cy - 4.5 * s, 9.0 * s, 9.0 * s);
+                self.stroke_rounded(box_r, 1.5 * s, color, stroke);
+            }
+            HudControl::CloseButton => {
+                let d = 4.2 * s;
+                self.draw_line(cx - d, cy - d, cx + d, cy + d, stroke);
+                self.draw_line(cx + d, cy - d, cx - d, cy + d, stroke);
+            }
+            HudControl::PinButton => {
+                // Minimal pushpin icon
+                let head = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: cx,
+                        y: cy - 2.5 * s,
+                    },
+                    radiusX: 3.2 * s,
+                    radiusY: 3.2 * s,
+                };
+                unsafe {
+                    self.ctx.DrawEllipse(&head, &self.brush, stroke, None);
+                }
+                self.draw_line(cx, cy + 0.8 * s, cx, cy + 5.5 * s, stroke);
+            }
+            HudControl::InspectorButton => {
+                // Sidebar inspector icon
+                let outer = RectF::new(cx - 5.5 * s, cy - 4.5 * s, 11.0 * s, 9.0 * s);
+                self.stroke_rounded(outer, 2.0 * s, color, stroke);
+                self.draw_line(
+                    cx + 1.5 * s,
+                    cy - 4.5 * s,
+                    cx + 1.5 * s,
+                    cy + 4.5 * s,
+                    stroke,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bottom Floating Glass Pill
+    // -----------------------------------------------------------------------
+    fn draw_bottom_pill(
+        &self,
+        _pill: RectF,
+        alpha: f32,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
+        let fmts = self.formats.as_ref().unwrap();
+
+        let zoom_label = format!("{:.0}%", state.camera.zoom_percent());
+        let bg_label = state.hud.backdrop.label();
+        let ch_label = state.inspector.channel_mode.label();
+
+        let items: [(HudControl, &str, bool); 6] = [
+            (HudControl::PrevImage, "‹", false),
+            (HudControl::NextImage, "›", false),
+            (HudControl::ZoomToggle, &zoom_label, false),
+            (HudControl::BackdropCycle, bg_label, false),
+            (
+                HudControl::ChannelCycle,
+                ch_label,
+                state.inspector.channel_mode != ChannelMode::Rgb,
+            ),
+            (HudControl::RegisterDefault, "Default", false),
+        ];
+
+        for (ctrl, label, active) in items {
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let is_hover = hovered == Some(ctrl);
+            let bg = if active {
+                rgba(0.36, 0.78, 0.98, 0.30 * alpha)
+            } else if is_hover {
+                rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.06 * alpha)
+            };
+            self.fill_rounded(rect, rect.h * 0.5, bg);
+            if active {
+                self.stroke_rounded(
+                    rect,
+                    rect.h * 0.5,
+                    rgba(0.45, 0.84, 1.0, 0.55 * alpha),
+                    1.0 * s,
+                );
+            }
+
+            let fmt = if ctrl == HudControl::ZoomToggle {
+                &fmts.mono
+            } else if matches!(ctrl, HudControl::PrevImage | HudControl::NextImage) {
+                &fmts.title
+            } else {
+                &fmts.small
+            };
+            let fg = if active {
+                rgba(0.70, 0.95, 1.0, 0.98 * alpha)
+            } else {
+                rgba(0.95, 0.97, 1.0, 0.92 * alpha)
+            };
+            self.draw_text(
+                label,
+                fmt,
+                rect,
+                fg,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Floating Glass Toast Notification
+    // -----------------------------------------------------------------------
+    fn draw_toast(&self, pill: RectF, alpha: f32, kind: ToastKind, text: &str, s: f32) {
+        let fmts = self.formats.as_ref().unwrap();
+        let dot_col = match kind {
+            ToastKind::Info => rgba(0.42, 0.82, 1.0, 0.96 * alpha),
+            ToastKind::Success => rgba(0.34, 0.88, 0.56, 0.96 * alpha),
+            ToastKind::Warning => rgba(0.98, 0.78, 0.30, 0.96 * alpha),
+            ToastKind::Error => rgba(0.98, 0.38, 0.44, 0.96 * alpha),
+        };
+        unsafe {
+            self.brush.SetColor(&dot_col);
+            let dot = D2D1_ELLIPSE {
+                point: D2D_POINT_2F {
+                    x: pill.x + 15.0 * s,
+                    y: pill.y + pill.h * 0.5,
+                },
+                radiusX: 4.0 * s,
+                radiusY: 4.0 * s,
+            };
+            self.ctx.FillEllipse(&dot, &self.brush);
+        }
+
+        let text_rect = RectF::new(
+            pill.x + 26.0 * s,
+            pill.y,
+            (pill.w - 38.0 * s).max(10.0),
+            pill.h,
+        );
+        self.draw_text(
+            text,
+            &fmts.body,
+            text_rect,
+            rgba(0.96, 0.98, 1.0, 0.96 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2 Option 2 Frosted Glass Inspector Drawer (300px)
+    // -----------------------------------------------------------------------
+    fn draw_inspector_drawer(
+        &self,
+        drawer: RectF,
+        alpha: f32,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
+        let pad = 14.0 * s;
+        let inner_x = drawer.x + pad;
+        let inner_w = (drawer.w - 2.0 * pad).max(40.0 * s);
+        let fmts = self.formats.as_ref().unwrap();
+
+        // Header + Reset pill
+        self.draw_text(
+            "GPU INSPECTOR",
+            &fmts.small,
+            RectF::new(inner_x, drawer.y + pad, inner_w - 60.0 * s, 22.0 * s),
+            rgba(0.68, 0.86, 1.0, 0.92 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+        if let Some(reset_rect) = layout.control_rect(HudControl::ResetInspector) {
+            let hover = hovered == Some(HudControl::ResetInspector);
+            self.fill_rounded(
+                reset_rect,
+                6.0 * s,
+                rgba(1.0, 1.0, 1.0, if hover { 0.18 } else { 0.08 } * alpha),
+            );
+            self.draw_text(
+                "Reset",
+                &fmts.small,
+                reset_rect,
+                rgba(0.94, 0.96, 1.0, 0.90 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        // 1. Live GPU Histogram card + Direct2D RGB/Luma overlapping curves
+        self.draw_histogram_card(
+            layout.histogram_rect,
+            state.inspector.histogram.as_ref(),
+            alpha,
+            s,
+        );
+
+        // 2. Channels Section
+        let ch_label_y = layout.histogram_rect.bottom() + 10.0 * s;
+        self.draw_text(
+            "CHANNELS",
+            &fmts.small,
+            RectF::new(inner_x, ch_label_y, inner_w, 16.0 * s),
+            rgba(0.72, 0.76, 0.84, 0.78 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+        for mode in [
+            ChannelMode::Rgb,
+            ChannelMode::Red,
+            ChannelMode::Green,
+            ChannelMode::Blue,
+            ChannelMode::Alpha,
+            ChannelMode::Luma,
+        ] {
+            let ctrl = HudControl::ChannelPill(mode);
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let active = state.inspector.channel_mode == mode;
+            let hover = hovered == Some(ctrl);
+            let active_tint = match mode {
+                ChannelMode::Red => rgba(0.96, 0.30, 0.36, 0.38 * alpha),
+                ChannelMode::Green => rgba(0.28, 0.86, 0.48, 0.36 * alpha),
+                ChannelMode::Blue => rgba(0.32, 0.62, 0.98, 0.40 * alpha),
+                _ => rgba(0.42, 0.80, 0.98, 0.32 * alpha),
+            };
+            let bg = if active {
+                active_tint
+            } else if hover {
+                rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.06 * alpha)
+            };
+            self.fill_rounded(rect, 6.0 * s, bg);
+            if active {
+                self.stroke_rounded(rect, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.40 * alpha), 1.0 * s);
+            }
+            self.draw_text(
+                mode.label(),
+                &fmts.small,
+                rect,
+                rgba(0.96, 0.98, 1.0, 0.94 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        // 3. EV Exposure & Gamma Glass Sliders
+        let ev_t = ((state.inspector.ev_exposure - vitro_core::InspectorState::MIN_EV)
+            / (vitro_core::InspectorState::MAX_EV - vitro_core::InspectorState::MIN_EV))
+            .clamp(0.0, 1.0);
+        self.draw_slider(
+            "Exposure (EV)",
+            &format!("{:+.2} EV", state.inspector.ev_exposure),
+            layout.ev_slider_track,
+            ev_t,
+            hovered == Some(HudControl::EvSlider),
+            alpha,
+            s,
+        );
+
+        let gamma_t = ((state.inspector.gamma - vitro_core::InspectorState::MIN_GAMMA)
+            / (vitro_core::InspectorState::MAX_GAMMA - vitro_core::InspectorState::MIN_GAMMA))
+            .clamp(0.0, 1.0);
+        self.draw_slider(
+            "Gamma",
+            &format!("{:.2} γ", state.inspector.gamma),
+            layout.gamma_slider_track,
+            gamma_t,
+            hovered == Some(HudControl::GammaSlider),
+            alpha,
+            s,
+        );
+
+        // 4. Tone Map Pills
+        for tm in [
+            ToneMapMode::Passthrough,
+            ToneMapMode::Clip,
+            ToneMapMode::Reinhard,
+            ToneMapMode::Aces,
+        ] {
+            let ctrl = HudControl::ToneMapPill(tm);
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let active = state.inspector.tone_map == tm;
+            let hover = hovered == Some(ctrl);
+            let bg = if active {
+                rgba(0.42, 0.80, 0.98, 0.30 * alpha)
+            } else if hover {
+                rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.06 * alpha)
+            };
+            self.fill_rounded(rect, 6.0 * s, bg);
+            if active {
+                self.stroke_rounded(rect, 6.0 * s, rgba(0.48, 0.86, 1.0, 0.55 * alpha), 1.0 * s);
+            }
+            self.draw_text(
+                tm.label(),
+                &fmts.small,
+                rect,
+                rgba(0.95, 0.97, 1.0, 0.92 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        // 5. Texture Tools: Mipmap Scrubber + 3x3 Tiling + Pixel Grid
+        if let (Some(prev_r), Some(next_r)) = (
+            layout.control_rect(HudControl::MipPrev),
+            layout.control_rect(HudControl::MipNext),
+        ) {
+            self.draw_text(
+                "TEXTURE TOOLS",
+                &fmts.small,
+                RectF::new(inner_x, prev_r.y - 16.0 * s, inner_w, 16.0 * s),
+                rgba(0.72, 0.76, 0.84, 0.78 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+
+            let mip_bar = RectF::new(prev_r.x, prev_r.y, next_r.right() - prev_r.x, prev_r.h);
+            self.fill_rounded(mip_bar, 6.0 * s, rgba(0.0, 0.0, 0.0, 0.24 * alpha));
+
+            for (ctrl, rect, sym) in [
+                (HudControl::MipPrev, prev_r, "‹"),
+                (HudControl::MipNext, next_r, "›"),
+            ] {
+                let hover = hovered == Some(ctrl);
+                if hover {
+                    self.fill_rounded(rect, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.16 * alpha));
+                }
+                self.draw_text(
+                    sym,
+                    &fmts.title,
+                    rect,
+                    rgba(0.95, 0.97, 1.0, 0.90 * alpha),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                );
+            }
+
+            let mip_label = format!(
+                "Mip {} / {}",
+                state.inspector.mip_level, state.inspector.max_mip_level
+            );
+            let center_r = RectF::new(
+                prev_r.right(),
+                prev_r.y,
+                (next_r.x - prev_r.right()).max(10.0),
+                prev_r.h,
+            );
+            self.draw_text(
+                &mip_label,
+                &fmts.mono,
+                center_r,
+                rgba(0.94, 0.96, 1.0, 0.92 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        let grid_active = state.inspector.effective_pixel_grid(state.camera.zoom());
+        for (ctrl, label, active) in [
+            (
+                HudControl::TilingToggle,
+                "3×3 Tile (T)",
+                state.inspector.tiling_3x3,
+            ),
+            (HudControl::PixelGridToggle, "Pixel Grid", grid_active),
+        ] {
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let hover = hovered == Some(ctrl);
+            let bg = if active {
+                rgba(0.42, 0.80, 0.98, 0.30 * alpha)
+            } else if hover {
+                rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.06 * alpha)
+            };
+            self.fill_rounded(rect, 6.0 * s, bg);
+            if active {
+                self.stroke_rounded(rect, 6.0 * s, rgba(0.48, 0.86, 1.0, 0.55 * alpha), 1.0 * s);
+            }
+            self.draw_text(
+                label,
+                &fmts.small,
+                rect,
+                rgba(0.95, 0.97, 1.0, 0.92 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        // 6. Live Cursor Pixel Probe Card
+        self.draw_probe_card(layout.probe_card_rect, state, alpha, s);
+
+        // 7. File & EXIF Metadata Rows
+        if layout.metadata_rect.h > 20.0 * s {
+            self.draw_metadata_rows(layout.metadata_rect, state, alpha, s);
+        }
+    }
+
+    fn draw_histogram_card(&self, rect: RectF, hist: Option<&HistogramData>, alpha: f32, s: f32) {
+        self.fill_rounded(rect, 8.0 * s, rgba(0.03, 0.035, 0.05, 0.52 * alpha));
+        self.stroke_rounded(rect, 8.0 * s, rgba(1.0, 1.0, 1.0, 0.10 * alpha), 1.0 * s);
+
+        let Some(h) = hist else {
+            let fmts = self.formats.as_ref().unwrap();
+            self.draw_text(
+                "Histogram pending…",
+                &fmts.small,
+                rect,
+                rgba(0.68, 0.72, 0.80, 0.65 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            return;
+        };
+
+        let inset = 4.0 * s;
+        let plot = RectF::new(
+            rect.x + inset,
+            rect.y + inset,
+            (rect.w - 2.0 * inset).max(4.0),
+            (rect.h - 2.0 * inset).max(4.0),
+        );
+
+        // Lightly smooth interior bins [0..256] (eliminates 8-bit EV quantization comb spikes)
+        // and normalize against interior peak [1..254] so clipped black/white needles don't squash midtones.
+        let smooth_bins = |raw: &[u32; 256]| -> [f32; 256] {
+            let mut tmp = [0.0f32; 256];
+            for i in 0..256usize {
+                let l = raw[i.saturating_sub(1)] as f32;
+                let c = raw[i] as f32;
+                let r = raw[(i + 1).min(255)] as f32;
+                tmp[i] = 0.25 * l + 0.50 * c + 0.25 * r;
+            }
+            let mut out = [0.0f32; 256];
+            for i in 0..256usize {
+                let l = tmp[i.saturating_sub(1)];
+                let c = tmp[i];
+                let r = tmp[(i + 1).min(255)];
+                out[i] = 0.25 * l + 0.50 * c + 0.25 * r;
+            }
+            out
+        };
+
+        let sr = smooth_bins(&h.r);
+        let sg = smooth_bins(&h.g);
+        let sb = smooth_bins(&h.b);
+        let sl = smooth_bins(&h.luma);
+
+        let interior_peak = sr[1..255]
+            .iter()
+            .chain(sg[1..255].iter())
+            .chain(sb[1..255].iter())
+            .chain(sl[1..255].iter())
+            .copied()
+            .fold(0.0f32, f32::max);
+        let norm_peak = if interior_peak > 1.0 {
+            interior_peak * 1.08
+        } else {
+            h.max_bin.max(1) as f32
+        };
+
+        let channels: [(&[f32; 256], D2D1_COLOR_F, D2D1_COLOR_F); 4] = [
+            (
+                &sr,
+                rgba(0.98, 0.30, 0.38, 0.24 * alpha),
+                rgba(0.98, 0.38, 0.44, 0.86 * alpha),
+            ),
+            (
+                &sg,
+                rgba(0.28, 0.88, 0.48, 0.22 * alpha),
+                rgba(0.34, 0.92, 0.54, 0.84 * alpha),
+            ),
+            (
+                &sb,
+                rgba(0.32, 0.62, 1.00, 0.24 * alpha),
+                rgba(0.42, 0.72, 1.00, 0.88 * alpha),
+            ),
+            (
+                &sl,
+                rgba(1.00, 1.00, 1.00, 0.14 * alpha),
+                rgba(1.00, 1.00, 1.00, 0.90 * alpha),
+            ),
+        ];
+
+        for (bins, fill_col, stroke_col) in channels {
+            self.draw_histogram_curve(plot, bins, norm_peak, fill_col, stroke_col, s);
+        }
+    }
+
+    fn draw_histogram_curve(
+        &self,
+        plot: RectF,
+        bins: &[f32; 256],
+        norm_peak: f32,
+        fill_col: D2D1_COLOR_F,
+        stroke_col: D2D1_COLOR_F,
+        s: f32,
+    ) {
+        let denom = norm_peak.max(1.0);
+        let base_y = plot.bottom();
+
+        // Filled curve path
+        if let Ok(fill_geom) = unsafe { self.factory.CreatePathGeometry() } {
+            if let Ok(sink) = unsafe { fill_geom.Open() } {
+                unsafe {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: plot.x,
+                            y: base_y,
+                        },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    for (i, &v) in bins.iter().enumerate() {
+                        let t = i as f32 / 255.0;
+                        let norm = (v / denom).clamp(0.0, 1.0).powf(0.82);
+                        let px = plot.x + t * plot.w;
+                        let py = base_y - norm * plot.h;
+                        sink.AddLine(D2D_POINT_2F { x: px, y: py });
+                    }
+                    sink.AddLine(D2D_POINT_2F {
+                        x: plot.right(),
+                        y: base_y,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if sink.Close().is_ok() {
+                        self.brush.SetColor(&fill_col);
+                        self.ctx.FillGeometry(&fill_geom, &self.brush, None);
+                    }
+                }
+            }
+        }
+
+        // Crisp top stroke polyline
+        if let Ok(stroke_geom) = unsafe { self.factory.CreatePathGeometry() } {
+            if let Ok(sink) = unsafe { stroke_geom.Open() } {
+                unsafe {
+                    let y0 = base_y - (bins[0] / denom).clamp(0.0, 1.0).powf(0.82) * plot.h;
+                    sink.BeginFigure(D2D_POINT_2F { x: plot.x, y: y0 }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    for (i, &v) in bins.iter().enumerate().skip(1) {
+                        let t = i as f32 / 255.0;
+                        let norm = (v / denom).clamp(0.0, 1.0).powf(0.82);
+                        sink.AddLine(D2D_POINT_2F {
+                            x: plot.x + t * plot.w,
+                            y: base_y - norm * plot.h,
+                        });
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        self.brush.SetColor(&stroke_col);
+                        self.ctx
+                            .DrawGeometry(&stroke_geom, &self.brush, (1.15 * s).max(1.0), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slider(
+        &self,
+        label: &str,
+        value_text: &str,
+        track_hit: RectF,
+        t: f32,
+        hovered: bool,
+        alpha: f32,
+        s: f32,
+    ) {
+        let fmts = self.formats.as_ref().unwrap();
+        let label_r = RectF::new(
+            track_hit.x,
+            track_hit.y - 18.0 * s,
+            track_hit.w * 0.6,
+            16.0 * s,
+        );
+        let val_r = RectF::new(
+            track_hit.x + track_hit.w * 0.5,
+            track_hit.y - 18.0 * s,
+            track_hit.w * 0.5,
+            16.0 * s,
+        );
+        self.draw_text(
+            label,
+            &fmts.small,
+            label_r,
+            rgba(0.84, 0.88, 0.94, 0.86 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+        self.draw_text(
+            value_text,
+            &fmts.mono,
+            val_r,
+            rgba(0.70, 0.92, 1.0, 0.94 * alpha),
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+
+        let bar_h = 4.0 * s;
+        let cy = track_hit.y + track_hit.h * 0.5;
+        let bar = RectF::new(track_hit.x, cy - bar_h * 0.5, track_hit.w, bar_h);
+        self.fill_rounded(bar, bar_h * 0.5, rgba(1.0, 1.0, 1.0, 0.16 * alpha));
+
+        let fill_w = (track_hit.w * t.clamp(0.0, 1.0)).max(bar_h);
+        let active_bar = RectF::new(bar.x, bar.y, fill_w, bar_h);
+        self.fill_rounded(active_bar, bar_h * 0.5, rgba(0.42, 0.82, 1.0, 0.85 * alpha));
+
+        let thumb_x = track_hit.x + track_hit.w * t.clamp(0.0, 1.0);
+        let thumb_r = if hovered { 6.5 * s } else { 5.5 * s };
+        unsafe {
+            self.brush.SetColor(&rgba(0.98, 0.99, 1.0, 0.98 * alpha));
+            self.ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: thumb_x, y: cy },
+                    radiusX: thumb_r,
+                    radiusY: thumb_r,
+                },
+                &self.brush,
+            );
+        }
+    }
+
+    fn draw_probe_card(&self, rect: RectF, state: &AppState, alpha: f32, s: f32) {
+        let fmts = self.formats.as_ref().unwrap();
+        self.fill_rounded(rect, 8.0 * s, rgba(0.03, 0.035, 0.05, 0.44 * alpha));
+        self.stroke_rounded(rect, 8.0 * s, rgba(1.0, 1.0, 1.0, 0.08 * alpha), 1.0 * s);
+
+        let pad = 8.0 * s;
+        if let Some(p) = state.inspector.cursor_probe {
+            let swatch_sz = (rect.h - 2.0 * pad).min(38.0 * s);
+            let swatch = RectF::new(
+                rect.x + pad,
+                rect.y + (rect.h - swatch_sz) * 0.5,
+                swatch_sz,
+                swatch_sz,
+            );
+            self.fill_rounded(
+                swatch,
+                6.0 * s,
+                rgba(
+                    p.rgba_u8[0] as f32 / 255.0,
+                    p.rgba_u8[1] as f32 / 255.0,
+                    p.rgba_u8[2] as f32 / 255.0,
+                    alpha,
+                ),
+            );
+            self.stroke_rounded(swatch, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.30 * alpha), 1.0 * s);
+
+            let tx = swatch.right() + 10.0 * s;
+            let tw = (rect.right() - pad - tx).max(10.0);
+            let line1 = format!("({}, {})  {}", p.x, p.y, p.to_hex_rgba());
+            let line2 = format!(
+                "RGBA {}, {}, {}, {}",
+                p.rgba_u8[0], p.rgba_u8[1], p.rgba_u8[2], p.rgba_u8[3]
+            );
+            let line3 = if p.is_hdr {
+                format!("HDR {}", p.to_float_string())
+            } else {
+                format!("FLT {}", p.to_float_string())
+            };
+
+            self.draw_text(
+                &line1,
+                &fmts.mono,
+                RectF::new(tx, rect.y + 6.0 * s, tw, 16.0 * s),
+                rgba(0.96, 0.98, 1.0, 0.95 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            self.draw_text(
+                &line2,
+                &fmts.mono,
+                RectF::new(tx, rect.y + 23.0 * s, tw, 15.0 * s),
+                rgba(0.76, 0.82, 0.90, 0.85 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            self.draw_text(
+                &line3,
+                &fmts.mono,
+                RectF::new(tx, rect.y + 39.0 * s, tw, 15.0 * s),
+                rgba(0.62, 0.86, 0.98, 0.85 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        } else {
+            self.draw_text(
+                "Hover canvas to probe pixel (Shift+C copies HEX)",
+                &fmts.small,
+                RectF::new(rect.x + pad, rect.y, rect.w - 2.0 * pad, rect.h),
+                rgba(0.70, 0.75, 0.84, 0.72 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+    }
+
+    fn draw_metadata_rows(&self, rect: RectF, state: &AppState, alpha: f32, s: f32) {
+        let Some(meta) = &state.active_image else {
+            return;
+        };
+        let fmts = self.formats.as_ref().unwrap();
+
+        let mut rows: Vec<(&str, String)> = vec![
+            (
+                "Format",
+                format!(
+                    "{} ({})",
+                    meta.container.display_name(),
+                    meta.format.display_name()
+                ),
+            ),
+            ("Size", format!("{} × {} px", meta.width, meta.height)),
+            ("File", format_file_size(meta.file_size_bytes)),
+            ("Color", meta.color_space_description.clone()),
+        ];
+        if meta.mip_count > 1 {
+            rows.push(("Mips", format!("{} levels", meta.mip_count)));
+        }
+        if meta.is_animated {
+            rows.push(("Frames", format!("{} frames", meta.frame_count)));
+        }
+        if let Some(exif) = &meta.exif {
+            if let Some(model) = &exif.camera_model {
+                rows.push(("Camera", model.clone()));
+            }
+            if let Some(lens) = &exif.lens_model {
+                rows.push(("Lens", lens.clone()));
+            }
+            let mut shot = Vec::new();
+            if let Some(fl) = exif.focal_length_mm {
+                shot.push(format!("{fl:.0}mm"));
+            }
+            if let Some(ap) = exif.aperture_f {
+                shot.push(format!("f/{ap:.1}"));
+            }
+            if let Some(exp) = &exif.exposure_time {
+                shot.push(exp.clone());
+            }
+            if let Some(iso) = exif.iso {
+                shot.push(format!("ISO {iso}"));
+            }
+            if !shot.is_empty() {
+                rows.push(("Shot", shot.join(" · ")));
+            }
+        }
+
+        let row_h = 18.0 * s;
+        let mut y = rect.y;
+        for (k, v) in rows {
+            if y + row_h > rect.bottom() {
+                break;
+            }
+            self.draw_text(
+                k,
+                &fmts.small,
+                RectF::new(rect.x, y, 64.0 * s, row_h),
+                rgba(0.68, 0.74, 0.84, 0.78 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            self.draw_text(
+                &v,
+                &fmts.small,
+                RectF::new(rect.x + 66.0 * s, y, (rect.w - 66.0 * s).max(10.0), row_h),
+                rgba(0.92, 0.95, 1.0, 0.90 * alpha),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            y += row_h;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Low-Level Direct2D Drawing Primitives
+    // -----------------------------------------------------------------------
+    fn fill_rounded(&self, r: RectF, radius: f32, color: D2D1_COLOR_F) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.x,
+                top: r.y,
+                right: r.right(),
+                bottom: r.bottom(),
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.brush.SetColor(&color);
+            self.ctx.FillRoundedRectangle(&rr, &self.brush);
+        }
+    }
+
+    fn stroke_rounded(&self, r: RectF, radius: f32, color: D2D1_COLOR_F, width: f32) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.x,
+                top: r.y,
+                right: r.right(),
+                bottom: r.bottom(),
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.brush.SetColor(&color);
+            self.ctx.DrawRoundedRectangle(&rr, &self.brush, width, None);
+        }
+    }
+
+    fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32) {
+        unsafe {
+            self.ctx.DrawLine(
+                D2D_POINT_2F { x: x0, y: y0 },
+                D2D_POINT_2F { x: x1, y: y1 },
+                &self.brush,
+                width,
+                None,
+            );
+        }
+    }
+
+    fn draw_text(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        r: RectF,
+        color: D2D1_COLOR_F,
+        h_align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+        v_align: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
+    ) {
+        if !r.is_valid() || text.is_empty() {
+            return;
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let rect = D2D_RECT_F {
+            left: r.x,
+            top: r.y,
+            right: r.right(),
+            bottom: r.bottom(),
+        };
+        unsafe {
+            let _ = format.SetTextAlignment(h_align);
+            let _ = format.SetParagraphAlignment(v_align);
+            self.brush.SetColor(&color);
+            self.ctx.DrawText(
+                &wide,
+                format,
+                &rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
+#[inline]
+const fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+fn select_font_family(dwrite: &IDWriteFactory, candidates: &[&str]) -> Vec<u16> {
+    let mut collection = None;
+    let has_collection = unsafe {
+        dwrite
+            .GetSystemFontCollection(&mut collection, false)
+            .is_ok()
+    };
+    if has_collection {
+        if let Some(col) = collection {
+            for &name in candidates {
+                let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut index = 0u32;
+                let mut exists = windows::Win32::Foundation::BOOL(0);
+                if unsafe {
+                    col.FindFamilyName(PCWSTR(wide.as_ptr()), &mut index, &mut exists)
+                        .is_ok()
+                } && exists.as_bool()
+                {
+                    return wide;
+                }
+            }
+        }
+    }
+    candidates
+        .last()
+        .copied()
+        .unwrap_or("Segoe UI")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn create_text_format(
+    dwrite: &IDWriteFactory,
+    family_wide: &[u16],
+    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+    size_px: f32,
+    ellipsis: bool,
+) -> Result<IDWriteTextFormat, GfxError> {
+    let format = unsafe {
+        dwrite
+            .CreateTextFormat(
+                PCWSTR(family_wide.as_ptr()),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size_px.max(8.0),
+                w!("en-us"),
+            )
+            .map_err(|e| GfxError::DeviceInit(format!("CreateTextFormat failed: {e}")))?
+    };
+    unsafe {
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        if ellipsis {
+            if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&format) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = format.SetTrimming(&trimming, Some(&sign));
+            }
+        }
+    }
+    Ok(format)
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes == 0 {
+        "—".to_string()
+    } else if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}

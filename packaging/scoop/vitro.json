@@ -1,0 +1,42 @@
+{
+    "$schema": "https://raw.githubusercontent.com/ScoopInstaller/Scoop/master/schema.json",
+    "version": "0.1.0",
+    "description": "Sub-35ms cold-start, glassmorphic Windows image viewer with a lazy GPU Dev/Artist Inspector.",
+    "homepage": "https://github.com/vitro-rs/vitro",
+    "license": "MIT OR Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/vitro-rs/vitro/releases/download/v0.1.0/vitro-v0.1.0-x86_64-pc-windows-msvc.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "arm64": {
+            "url": "https://github.com/vitro-rs/vitro/releases/download/v0.1.0/vitro-v0.1.0-aarch64-pc-windows-msvc.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "vitro.exe",
+    "shortcuts": [
+        [
+            "vitro.exe",
+            "Vitro"
+        ]
+    ],
+    "notes": [
+        "Run 'vitro --register --open-settings' to register Vitro as a Windows image viewer (HKCU, no admin required).",
+        "Run 'vitro --unregister' before uninstalling to remove user file associations."
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/vitro-rs/vitro/releases/download/v$version/vitro-v$version-x86_64-pc-windows-msvc.zip"
+            },
+            "arm64": {
+                "url": "https://github.com/vitro-rs/vitro/releases/download/v$version/vitro-v$version-aarch64-pc-windows-msvc.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

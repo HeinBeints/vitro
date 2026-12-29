@@ -1,0 +1,19 @@
+[package]
+name = "vitro-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Vitro thin binary entry point orchestrating Win32, D3D11/DComp, SIMD decode, and lazy Option 2 Inspector"
+
+[[bin]]
+name = "vitro"
+path = "src/main.rs"
+
+[dependencies]
+vitro-trace.workspace = true
+vitro-core.workspace = true
+vitro-decode.workspace = true
+vitro-win32.workspace = true
+vitro-gfx.workspace = true
+crossbeam-channel.workspace = true

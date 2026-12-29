@@ -1,0 +1,33 @@
+[package]
+name = "vitro-gfx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Direct3D 11, DirectComposition, Direct2D/DirectWrite frosted glass HUD, and lazy Option 2 GPU Inspector shaders for Vitro"
+
+[dependencies]
+vitro-core.workspace = true
+vitro-trace.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Note: Win32_Graphics_Direct3D_Fxc is intentionally excluded from runtime dependencies.
+# All HLSL shaders are pre-compiled to DXBC bytecode at build time in build.rs so
+# vitro.exe has ZERO runtime dependency on d3dcompiler_47.dll.
+windows = { workspace = true, features = [
+    "Foundation_Numerics",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+] }

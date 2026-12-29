@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: Vitro.Vitro
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Vitro Contributors
+PublisherUrl: https://github.com/vitro-rs/vitro
+PublisherSupportUrl: https://github.com/vitro-rs/vitro/issues
+Author: Vitro Contributors
+PackageName: Vitro
+PackageUrl: https://github.com/vitro-rs/vitro
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/vitro-rs/vitro/blob/main/LICENSE-MIT
+Copyright: Copyright (c) 2026 Vitro Contributors
+ShortDescription: Sub-35ms cold-start, glassmorphic Windows image viewer with a lazy GPU Dev/Artist Inspector.
+Description: >-
+  Vitro is a single-binary (~2-4 MB), zero-framework Rust image viewer built directly on Win32,
+  Direct3D 11, DirectComposition, and HLSL. It delivers native Windows 11 Acrylic/Mica
+  glassmorphism, sub-35ms cold starts (<5ms warm standby), 120-240Hz spring-physics navigation,
+  direct BC1-BC7 mipmap upload, and a lazy-loaded GPU Dev/Artist Inspector (RGBA channels,
+  HDR/EXR exposure & ACES tone mapping, 3x3 seamless tiling, and live 256-bin GPU histogram).
+Moniker: vitro
+Tags:
+  - image-viewer
+  - photo-viewer
+  - direct3d11
+  - rust
+  - hdr
+  - exr
+  - dds
+  - ktx2
+  - glassmorphism
+  - portable
+ReleaseNotesUrl: https://github.com/vitro-rs/vitro/releases/tag/v0.1.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: vitro.exe
+    PortableCommandAlias: vitro
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/vitro-rs/vitro/releases/download/v0.1.0/vitro-v0.1.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - Architecture: arm64
+    InstallerUrl: https://github.com/vitro-rs/vitro/releases/download/v0.1.0/vitro-v0.1.0-aarch64-pc-windows-msvc.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: singleton
+ManifestVersion: 1.6.0

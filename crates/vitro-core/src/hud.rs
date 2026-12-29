@@ -1,0 +1,245 @@
+//! HUD visibility, alpha backdrop modes, toast notifications, and animation playback state.
+
+use serde::{Deserialize, Serialize};
+
+/// Canvas transparency backdrop behind images with alpha channels (`B` key cycles).
+///
+/// Numeric discriminants match `PS_Image.hlsl`'s `backdrop_mode` cbuffer field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u32)]
+pub enum AlphaBackdrop {
+    /// Premultiplied transparent canvas revealing Windows 11 Acrylic/Mica glass behind the image.
+    #[default]
+    Acrylic = 0,
+    /// Screen-space crisp transparency checkerboard.
+    Checkerboard = 1,
+    /// Solid dark matte backdrop (`#121216`).
+    Dark = 2,
+    /// Solid light matte backdrop (`#ECEEF2`).
+    Light = 3,
+}
+
+impl AlphaBackdrop {
+    /// Cycles through backdrop modes (`B` shortcut).
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Acrylic => Self::Checkerboard,
+            Self::Checkerboard => Self::Dark,
+            Self::Dark => Self::Light,
+            Self::Light => Self::Acrylic,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Acrylic => "Acrylic Glass",
+            Self::Checkerboard => "Checkerboard",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+}
+
+/// Visual severity/accent for floating glass toast badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Transient frosted glass toast notification (e.g., `"Copied #FF8000FF"`, `"Moved to _picks"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToastMessage {
+    pub text: String,
+    pub kind: ToastKind,
+    pub remaining_sec: f32,
+    pub total_sec: f32,
+    /// Smooth fade-in/fade-out opacity (`0.0..=1.0`).
+    pub opacity: f32,
+}
+
+impl ToastMessage {
+    pub const DEFAULT_DURATION_SEC: f32 = 1.8;
+
+    pub fn new(text: impl Into<String>, kind: ToastKind, duration_sec: f32) -> Self {
+        let total = duration_sec.max(0.25);
+        Self {
+            text: text.into(),
+            kind,
+            remaining_sec: total,
+            total_sec: total,
+            opacity: 0.0,
+        }
+    }
+
+    /// Advances toast lifetime and returns `true` while still visible.
+    pub fn tick(&mut self, dt_sec: f32) -> bool {
+        let dt = dt_sec.clamp(0.0, 0.05);
+        self.remaining_sec = (self.remaining_sec - dt).max(0.0);
+        let elapsed = self.total_sec - self.remaining_sec;
+        let fade_in = (elapsed / 0.12).clamp(0.0, 1.0);
+        let fade_out = (self.remaining_sec / 0.25).clamp(0.0, 1.0);
+        self.opacity = fade_in.min(fade_out);
+        self.remaining_sec > 0.0
+    }
+}
+
+/// Floating glass HUD pills, window chrome flags, toast badge, and animated playback controls.
+#[derive(Debug, Clone)]
+pub struct HudState {
+    /// Whether floating top/bottom glass pills are currently shown.
+    pub visible: bool,
+    /// Animated HUD opacity (`0.0` hidden .. `1.0` visible).
+    pub opacity: f32,
+    /// Seconds elapsed since last pointer motion or interaction.
+    pub idle_timer_sec: f32,
+    /// Auto-hide timeout in seconds (from `vitro.toml`).
+    pub auto_hide_delay_sec: f32,
+    /// Cursor is hovering over a HUD pill (suppresses auto-hide).
+    pub pointer_over_hud: bool,
+    /// Always-on-top window pin (`P` shortcut).
+    pub pinned_on_top: bool,
+    /// Borderless fullscreen toggle (`F11`).
+    pub fullscreen: bool,
+    /// Active alpha transparency backdrop (`B`).
+    pub backdrop: AlphaBackdrop,
+    /// Currently visible floating glass toast, if any.
+    pub active_toast: Option<ToastMessage>,
+    /// Animated GIF/WebP playback pause flag (`K`).
+    pub playback_paused: bool,
+    /// Current animated frame index.
+    pub current_anim_frame: usize,
+    /// Accumulated milliseconds toward the next animation frame.
+    pub anim_elapsed_ms: f32,
+}
+
+impl Default for HudState {
+    fn default() -> Self {
+        Self::new(AlphaBackdrop::Acrylic, 2.0)
+    }
+}
+
+impl HudState {
+    pub fn new(backdrop: AlphaBackdrop, auto_hide_delay_sec: f32) -> Self {
+        Self {
+            visible: true,
+            opacity: 1.0,
+            idle_timer_sec: 0.0,
+            auto_hide_delay_sec: auto_hide_delay_sec.max(0.25),
+            pointer_over_hud: false,
+            pinned_on_top: false,
+            fullscreen: false,
+            backdrop,
+            active_toast: None,
+            playback_paused: false,
+            current_anim_frame: 0,
+            anim_elapsed_ms: 0.0,
+        }
+    }
+
+    /// Wakes the floating HUD on mouse move or keyboard feedback.
+    pub fn on_pointer_activity(&mut self) {
+        self.visible = true;
+        self.idle_timer_sec = 0.0;
+    }
+
+    /// Displays a transient floating glass toast badge.
+    pub fn show_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        self.active_toast = Some(ToastMessage::new(
+            text,
+            kind,
+            ToastMessage::DEFAULT_DURATION_SEC,
+        ));
+    }
+
+    /// Cycles the alpha backdrop and displays a confirmation toast.
+    pub fn cycle_backdrop(&mut self) -> AlphaBackdrop {
+        self.backdrop = self.backdrop.next();
+        self.show_toast(
+            format!("Backdrop: {}", self.backdrop.label()),
+            ToastKind::Info,
+        );
+        self.backdrop
+    }
+
+    /// Resets animation timeline when switching images.
+    pub fn reset_animation(&mut self) {
+        self.playback_paused = false;
+        self.current_anim_frame = 0;
+        self.anim_elapsed_ms = 0.0;
+    }
+
+    /// Advances HUD fade, auto-hide timer, and active toast.
+    /// Returns `true` if any visual HUD element is actively animating.
+    pub fn tick(&mut self, dt_sec: f32) -> bool {
+        let dt = dt_sec.clamp(0.0, 0.05);
+        let mut animating = false;
+
+        // Auto-hide countdown when pointer is idle outside HUD pills.
+        if self.visible && !self.pointer_over_hud {
+            self.idle_timer_sec += dt;
+            if self.idle_timer_sec >= self.auto_hide_delay_sec {
+                self.visible = false;
+            }
+        }
+
+        // Smooth exponential opacity transition (~150ms).
+        let target_opacity = if self.visible { 1.0 } else { 0.0 };
+        let diff = target_opacity - self.opacity;
+        if diff.abs() > 0.005 {
+            let rate = if self.visible { 18.0 } else { 9.0 };
+            self.opacity = (self.opacity + diff * (1.0 - (-rate * dt).exp())).clamp(0.0, 1.0);
+            animating = true;
+        } else {
+            self.opacity = target_opacity;
+        }
+
+        // Keep ticking while auto-hide countdown is pending (low-cost check can also use OS timer,
+        // so only mark high-rate frame animation active during actual opacity/toast transitions).
+        if let Some(toast) = &mut self.active_toast {
+            if toast.tick(dt) {
+                animating = true;
+            } else {
+                self.active_toast = None;
+                animating = true; // one final frame to clear toast
+            }
+        }
+
+        animating
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_cycles_through_all_four_modes() {
+        let mut b = AlphaBackdrop::Acrylic;
+        b = b.next();
+        assert_eq!(b, AlphaBackdrop::Checkerboard);
+        b = b.next();
+        assert_eq!(b, AlphaBackdrop::Dark);
+        b = b.next();
+        assert_eq!(b, AlphaBackdrop::Light);
+        b = b.next();
+        assert_eq!(b, AlphaBackdrop::Acrylic);
+    }
+
+    #[test]
+    fn toast_fades_in_out_and_clears() {
+        let mut hud = HudState::new(AlphaBackdrop::Acrylic, 1.0);
+        hud.show_toast("Copied #112233FF", ToastKind::Success);
+        assert!(hud.active_toast.is_some());
+
+        for _ in 0..100 {
+            hud.tick(0.02);
+        }
+        assert!(hud.active_toast.is_none());
+        assert!(!hud.visible);
+        assert_eq!(hud.opacity, 0.0);
+    }
+}

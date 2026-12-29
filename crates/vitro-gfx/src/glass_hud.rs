@@ -1,0 +1,903 @@
+//! Phase 1 Lazy Dual-Kawase Frosted Glass HUD & Interactive Hit-Testing Layout.
+//!
+//! Computes DPI-aware rects for the Top Floating Pill, Bottom Floating Pill,
+//! Glass Toast Badge, and 300px Right-Side Option 2 Inspector Drawer, and runs
+//! the Dual-Kawase blur + SDF composite pass (`shaders/glass_kawase.hlsl`).
+
+use vitro_core::{AppState, ChannelMode, InspectorState, ToneMapMode};
+use windows::Win32::Graphics::Direct3D::{
+    D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
+    D3D11_VIEWPORT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+use crate::device::{create_constant_buffer, update_constant_buffer};
+use crate::shaders::{
+    GlassCompositeParams, KawaseParams, GLASS_COMPOSITE_PS, GLASS_DOWNSAMPLE_PS,
+    GLASS_FLAG_OUTPUT_SCRGB, GLASS_KAWASE_VS, GLASS_PANEL_VS, GLASS_UPSAMPLE_PS,
+};
+use crate::GfxError;
+
+// ---------------------------------------------------------------------------
+// DPI-Aware HUD Geometry & Interactive Hit-Testing Contract
+// ---------------------------------------------------------------------------
+
+/// Axis-aligned rectangle in physical screen pixels (`(0, 0)` = top-left of client area).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl RectF {
+    #[inline]
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    #[inline]
+    pub fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    #[inline]
+    pub fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        self.w > 0.5 && self.h > 0.5
+    }
+
+    #[inline]
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        self.is_valid()
+            && px >= self.x
+            && px <= self.x + self.w
+            && py >= self.y
+            && py <= self.y + self.h
+    }
+
+    /// Returns horizontal normalized position `0.0..=1.0` within this rect (for sliders).
+    #[inline]
+    pub fn normalized_x(self, px: f32) -> f32 {
+        if self.w <= 1e-4 {
+            0.0
+        } else {
+            ((px - self.x) / self.w).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Interactive controls embedded inside the floating glass pills and Inspector drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HudControl {
+    // Top Floating Glass Pill
+    TopBarBackground,
+    PinButton,
+    InspectorButton,
+    MinimizeButton,
+    MaximizeButton,
+    CloseButton,
+
+    // Bottom Floating Glass Pill
+    BottomBarBackground,
+    PrevImage,
+    NextImage,
+    ZoomToggle,
+    BackdropCycle,
+    ChannelCycle,
+    RegisterDefault,
+
+    // Right-Side Frosted Glass Option 2 Inspector Drawer
+    InspectorDrawerBackground,
+    ResetInspector,
+    ChannelPill(ChannelMode),
+    EvSlider,
+    GammaSlider,
+    ToneMapPill(ToneMapMode),
+    MipPrev,
+    MipNext,
+    TilingToggle,
+    PixelGridToggle,
+}
+
+/// Hit-test result returned by [`HudLayout::hit_test`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudHit {
+    pub control: HudControl,
+    pub rect: RectF,
+    /// Normalized `[0.0, 1.0]` horizontal coordinate inside `rect` (useful for EV/Gamma sliders).
+    pub slider_t: f32,
+}
+
+/// A single interactive control region in [`HudLayout`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudRegion {
+    pub control: HudControl,
+    pub rect: RectF,
+}
+
+/// Complete physical-pixel layout for all frosted glass panels and interactive controls.
+#[derive(Debug, Clone, Default)]
+pub struct HudLayout {
+    pub dpi_scale: f32,
+    pub top_pill: Option<RectF>,
+    pub top_pill_opacity: f32,
+    pub bottom_pill: Option<RectF>,
+    pub bottom_pill_opacity: f32,
+    pub toast_pill: Option<RectF>,
+    pub toast_opacity: f32,
+    pub inspector_drawer: Option<RectF>,
+    pub inspector_opacity: f32,
+
+    // Inspector sub-regions for Direct2D rendering
+    pub histogram_rect: RectF,
+    pub ev_slider_track: RectF,
+    pub gamma_slider_track: RectF,
+    pub probe_card_rect: RectF,
+    pub metadata_rect: RectF,
+
+    // Interactive regions (ordered top-to-bottom / most specific first for hit testing)
+    pub controls: Vec<HudRegion>,
+}
+
+impl HudLayout {
+    /// Computes crisp DPI-scaled physical pixel rects for all HUD pills, toast, and Inspector drawer.
+    pub fn compute(state: &AppState) -> Self {
+        let s = (state.dpi.max(96) as f32) / 96.0;
+        let vp_w = state.viewport.width.max(1.0);
+        let vp_h = state.viewport.height.max(1.0);
+
+        let mut layout = Self {
+            dpi_scale: s,
+            ..Default::default()
+        };
+
+        let margin = 12.0 * s;
+        let drawer_slide = state.inspector.drawer_slide.clamp(0.0, 1.0);
+        let drawer_w =
+            (InspectorState::DRAWER_WIDTH_PX * s).min((vp_w - 2.0 * margin).max(180.0 * s));
+
+        // 1. Right-side Option 2 Frosted Glass Inspector Drawer (slides cleanly from right edge)
+        let reserved_right = if drawer_slide > 0.01 {
+            let x = vp_w - (drawer_w + margin) * drawer_slide;
+            let h = (vp_h - 2.0 * margin).max(160.0 * s);
+            let drawer = RectF::new(x, margin, drawer_w, h);
+            layout.inspector_drawer = Some(drawer);
+            layout.inspector_opacity = (drawer_slide * 1.4).clamp(0.0, 1.0);
+
+            // Populate inspector controls from top to bottom inside the drawer
+            let pad = 14.0 * s;
+            let inner_x = drawer.x + pad;
+            let inner_w = (drawer.w - 2.0 * pad).max(40.0 * s);
+            let mut y = drawer.y + pad;
+
+            // Header row + Reset button
+            let reset_w = 52.0 * s;
+            let reset_h = 22.0 * s;
+            layout.controls.push(HudRegion {
+                control: HudControl::ResetInspector,
+                rect: RectF::new(inner_x + inner_w - reset_w, y, reset_w, reset_h),
+            });
+            y += 30.0 * s;
+
+            // Live GPU Histogram card
+            let hist_h = 76.0 * s;
+            layout.histogram_rect = RectF::new(inner_x, y, inner_w, hist_h);
+            y += hist_h + 12.0 * s;
+
+            // Channel Isolation Pills (RGB, R, G, B, A, Luma)
+            y += 16.0 * s; // section label space
+            let ch_modes = [
+                ChannelMode::Rgb,
+                ChannelMode::Red,
+                ChannelMode::Green,
+                ChannelMode::Blue,
+                ChannelMode::Alpha,
+                ChannelMode::Luma,
+            ];
+            let gap = 4.0 * s;
+            let pill_w = (inner_w - gap * (ch_modes.len() as f32 - 1.0)) / ch_modes.len() as f32;
+            let pill_h = 24.0 * s;
+            for (i, &mode) in ch_modes.iter().enumerate() {
+                layout.controls.push(HudRegion {
+                    control: HudControl::ChannelPill(mode),
+                    rect: RectF::new(inner_x + (pill_w + gap) * i as f32, y, pill_w, pill_h),
+                });
+            }
+            y += pill_h + 14.0 * s;
+
+            // EV Exposure Slider (-8.0 .. +8.0)
+            y += 18.0 * s; // label + value row
+            let slider_h = 20.0 * s;
+            let ev_rect = RectF::new(inner_x, y, inner_w, slider_h);
+            layout.ev_slider_track = ev_rect;
+            layout.controls.push(HudRegion {
+                control: HudControl::EvSlider,
+                rect: ev_rect,
+            });
+            y += slider_h + 8.0 * s;
+
+            // Gamma Slider (0.2 .. 3.0)
+            y += 18.0 * s;
+            let gamma_rect = RectF::new(inner_x, y, inner_w, slider_h);
+            layout.gamma_slider_track = gamma_rect;
+            layout.controls.push(HudRegion {
+                control: HudControl::GammaSlider,
+                rect: gamma_rect,
+            });
+            y += slider_h + 10.0 * s;
+
+            // Tone Map Pills (Pass, Clip, Reinhard, ACES)
+            let tm_modes = [
+                ToneMapMode::Passthrough,
+                ToneMapMode::Clip,
+                ToneMapMode::Reinhard,
+                ToneMapMode::Aces,
+            ];
+            let tm_w = (inner_w - gap * (tm_modes.len() as f32 - 1.0)) / tm_modes.len() as f32;
+            for (i, &tm) in tm_modes.iter().enumerate() {
+                layout.controls.push(HudRegion {
+                    control: HudControl::ToneMapPill(tm),
+                    rect: RectF::new(inner_x + (tm_w + gap) * i as f32, y, tm_w, pill_h),
+                });
+            }
+            y += pill_h + 14.0 * s;
+
+            // Texture Tools: Mip Scrubber + 3x3 Tiling + Pixel Grid
+            y += 16.0 * s;
+            let btn_h = 26.0 * s;
+            let step_w = 26.0 * s;
+            layout.controls.push(HudRegion {
+                control: HudControl::MipPrev,
+                rect: RectF::new(inner_x, y, step_w, btn_h),
+            });
+            layout.controls.push(HudRegion {
+                control: HudControl::MipNext,
+                rect: RectF::new(inner_x + inner_w - step_w, y, step_w, btn_h),
+            });
+            y += btn_h + 8.0 * s;
+
+            let half_w = (inner_w - gap) * 0.5;
+            layout.controls.push(HudRegion {
+                control: HudControl::TilingToggle,
+                rect: RectF::new(inner_x, y, half_w, btn_h),
+            });
+            layout.controls.push(HudRegion {
+                control: HudControl::PixelGridToggle,
+                rect: RectF::new(inner_x + half_w + gap, y, half_w, btn_h),
+            });
+            y += btn_h + 14.0 * s;
+
+            // Live Cursor Pixel Probe card
+            let probe_h = 62.0 * s;
+            layout.probe_card_rect = RectF::new(inner_x, y, inner_w, probe_h);
+            y += probe_h + 10.0 * s;
+
+            // File & EXIF Metadata area (remaining height inside drawer)
+            let meta_h = (drawer.bottom() - pad - y).max(0.0);
+            layout.metadata_rect = RectF::new(inner_x, y, inner_w, meta_h);
+
+            (drawer_w + margin) * drawer_slide
+        } else {
+            0.0
+        };
+
+        let usable_w = (vp_w - reserved_right).max(200.0 * s);
+        let hud_opacity = state.hud.opacity.clamp(0.0, 1.0);
+
+        // 2. Top Floating Glass Pill
+        if hud_opacity > 0.01 && vp_h >= 100.0 * s {
+            let pill_h = 38.0 * s;
+            let pill_w = (usable_w - 2.0 * margin).clamp(240.0 * s, 920.0 * s);
+            let pill_x = ((usable_w - pill_w) * 0.5).max(margin);
+            let pill = RectF::new(pill_x, margin, pill_w, pill_h);
+            layout.top_pill = Some(pill);
+            layout.top_pill_opacity = hud_opacity;
+
+            // Right-aligned buttons inside top pill: [Pin] [Insp] | [Min] [Max] [Close]
+            let btn_w = 30.0 * s;
+            let btn_h = 26.0 * s;
+            let btn_y = pill.y + (pill.h - btn_h) * 0.5;
+            let btn_gap = 4.0 * s;
+            let mut rx = pill.right() - 8.0 * s;
+
+            let buttons = [
+                HudControl::CloseButton,
+                HudControl::MaximizeButton,
+                HudControl::MinimizeButton,
+                HudControl::InspectorButton,
+                HudControl::PinButton,
+            ];
+            for (idx, ctrl) in buttons.into_iter().enumerate() {
+                if idx == 3 {
+                    rx -= 6.0 * s; // visual separator between window chrome and tool toggles
+                }
+                rx -= btn_w;
+                layout.controls.push(HudRegion {
+                    control: ctrl,
+                    rect: RectF::new(rx, btn_y, btn_w, btn_h),
+                });
+                rx -= btn_gap;
+            }
+        }
+
+        // 3. Bottom Floating Glass Pill (exact symmetric width around controls)
+        let mut bottom_pill_top = vp_h - margin;
+        if hud_opacity > 0.01 && vp_h >= 120.0 * s {
+            let pad = 8.0 * s;
+            let btn_h = 28.0 * s;
+            let gap = 6.0 * s;
+            let nav_w = 30.0 * s;
+            let zoom_w = 64.0 * s;
+            let bg_w = 94.0 * s;
+            let ch_w = 48.0 * s;
+            let reg_w = 62.0 * s;
+            let ideal_w = pad * 2.0 + nav_w * 2.0 + zoom_w + bg_w + ch_w + reg_w + gap * 5.5;
+
+            let pill_h = 42.0 * s;
+            let pill_w = ideal_w.min((usable_w - 2.0 * margin).max(240.0 * s));
+            let pill_x = ((usable_w - pill_w) * 0.5).max(margin);
+            let pill_y = vp_h - margin - pill_h;
+            let pill = RectF::new(pill_x, pill_y, pill_w, pill_h);
+            layout.bottom_pill = Some(pill);
+            layout.bottom_pill_opacity = hud_opacity;
+            bottom_pill_top = pill.y;
+
+            let btn_y = pill.y + (pill.h - btn_h) * 0.5;
+            let mut x = pill.x + pad;
+
+            layout.controls.push(HudRegion {
+                control: HudControl::PrevImage,
+                rect: RectF::new(x, btn_y, nav_w, btn_h),
+            });
+            x += nav_w + gap;
+
+            layout.controls.push(HudRegion {
+                control: HudControl::NextImage,
+                rect: RectF::new(x, btn_y, nav_w, btn_h),
+            });
+            x += nav_w + gap * 1.5;
+
+            layout.controls.push(HudRegion {
+                control: HudControl::ZoomToggle,
+                rect: RectF::new(x, btn_y, zoom_w, btn_h),
+            });
+            x += zoom_w + gap;
+
+            layout.controls.push(HudRegion {
+                control: HudControl::BackdropCycle,
+                rect: RectF::new(x, btn_y, bg_w, btn_h),
+            });
+            x += bg_w + gap;
+
+            if x + ch_w <= pill.right() - pad + 1.0 {
+                layout.controls.push(HudRegion {
+                    control: HudControl::ChannelCycle,
+                    rect: RectF::new(x, btn_y, ch_w, btn_h),
+                });
+                x += ch_w + gap;
+            }
+
+            let avail_reg = pill.right() - pad - x;
+            if avail_reg >= 46.0 * s {
+                layout.controls.push(HudRegion {
+                    control: HudControl::RegisterDefault,
+                    rect: RectF::new(x, btn_y, avail_reg.min(reg_w), btn_h),
+                });
+            }
+        }
+
+        // 4. Floating Glass Toast Notification Badge
+        if let Some(toast) = &state.hud.active_toast {
+            if toast.opacity > 0.01 {
+                let toast_h = 34.0 * s;
+                let est_w = ((toast.text.chars().count() as f32) * 6.2 * s + 42.0 * s)
+                    .clamp(112.0 * s, (usable_w - 2.0 * margin).max(112.0 * s));
+                let slide_y = (1.0 - toast.opacity) * 8.0 * s;
+                let toast_x = ((usable_w - est_w) * 0.5).max(margin);
+                let toast_y = (bottom_pill_top - 10.0 * s - toast_h + slide_y).max(margin);
+                layout.toast_pill = Some(RectF::new(toast_x, toast_y, est_w, toast_h));
+                layout.toast_opacity = toast.opacity.clamp(0.0, 1.0);
+            }
+        }
+
+        // Append container background hit targets last so specific buttons win hit testing.
+        if let Some(r) = layout.inspector_drawer {
+            layout.controls.push(HudRegion {
+                control: HudControl::InspectorDrawerBackground,
+                rect: r,
+            });
+        }
+        if let Some(r) = layout.top_pill {
+            layout.controls.push(HudRegion {
+                control: HudControl::TopBarBackground,
+                rect: r,
+            });
+        }
+        if let Some(r) = layout.bottom_pill {
+            layout.controls.push(HudRegion {
+                control: HudControl::BottomBarBackground,
+                rect: r,
+            });
+        }
+
+        layout
+    }
+
+    /// Returns the topmost interactive HUD control at physical pixel coordinate `(x, y)`.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<HudHit> {
+        for region in &self.controls {
+            if region.rect.contains(x, y) {
+                return Some(HudHit {
+                    control: region.control,
+                    rect: region.rect,
+                    slider_t: region.rect.normalized_x(x),
+                });
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if `(x, y)` lies over any visible glass HUD pill or the Inspector drawer.
+    pub fn is_over_hud(&self, x: f32, y: f32) -> bool {
+        self.top_pill.is_some_and(|r| r.contains(x, y))
+            || self.bottom_pill.is_some_and(|r| r.contains(x, y))
+            || self.inspector_drawer.is_some_and(|r| r.contains(x, y))
+    }
+
+    /// Returns `true` if any frosted glass surface needs to be rendered this frame.
+    pub fn has_visible_glass(&self) -> bool {
+        self.top_pill.is_some()
+            || self.bottom_pill.is_some()
+            || self.toast_pill.is_some()
+            || self.inspector_drawer.is_some()
+    }
+
+    /// Finds the computed rect for a specific interactive control.
+    pub fn control_rect(&self, target: HudControl) -> Option<RectF> {
+        self.controls
+            .iter()
+            .find(|r| r.control == target)
+            .map(|r| r.rect)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dual-Kawase Frosted Glass GPU Pass
+// ---------------------------------------------------------------------------
+
+struct OffscreenTarget {
+    texture: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    srv: ID3D11ShaderResourceView,
+    width: u32,
+    height: u32,
+}
+
+impl OffscreenTarget {
+    fn new(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<Self, GfxError> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture: Option<ID3D11Texture2D> = None;
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .map_err(|e| GfxError::Render(format!("Kawase CreateTexture2D failed: {e}")))?;
+            let tex = texture.unwrap();
+            device
+                .CreateRenderTargetView(&tex, None, Some(&mut rtv))
+                .map_err(|e| GfxError::Render(format!("Kawase CreateRTV failed: {e}")))?;
+            device
+                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                .map_err(|e| GfxError::Render(format!("Kawase CreateSRV failed: {e}")))?;
+            Ok(Self {
+                texture: tex,
+                rtv: rtv.unwrap(),
+                srv: srv.unwrap(),
+                width: w,
+                height: h,
+            })
+        }
+    }
+}
+
+/// Phase 1 GPU Dual-Kawase blur pyramid & SDF frosted glass panel compositor.
+pub struct GlassHudPass {
+    vs_fullscreen: ID3D11VertexShader,
+    vs_panel: ID3D11VertexShader,
+    ps_downsample: ID3D11PixelShader,
+    ps_upsample: ID3D11PixelShader,
+    ps_composite: ID3D11PixelShader,
+    cb_kawase: ID3D11Buffer,
+    cb_glass: ID3D11Buffer,
+    sampler_linear_clamp: ID3D11SamplerState,
+    rasterizer: ID3D11RasterizerState,
+    blend_replace: ID3D11BlendState,
+    blend_premul: ID3D11BlendState,
+
+    // Ping-pong blur pyramid (reallocated lazily on viewport size/format change)
+    capture_tex: Option<OffscreenTarget>,
+    half_tex: Option<OffscreenTarget>,
+    quarter_tex: Option<OffscreenTarget>,
+    up_half_tex: Option<OffscreenTarget>,
+    cached_size: (u32, u32),
+    cached_format: DXGI_FORMAT,
+}
+
+impl GlassHudPass {
+    pub fn new(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<Self, GfxError> {
+        let _span = vitro_trace::span("gfx", "GlassHudPass::new");
+
+        let mut vs_fullscreen: Option<ID3D11VertexShader> = None;
+        let mut vs_panel: Option<ID3D11VertexShader> = None;
+        let mut ps_downsample: Option<ID3D11PixelShader> = None;
+        let mut ps_upsample: Option<ID3D11PixelShader> = None;
+        let mut ps_composite: Option<ID3D11PixelShader> = None;
+
+        unsafe {
+            device
+                .CreateVertexShader(GLASS_KAWASE_VS, None, Some(&mut vs_fullscreen))
+                .map_err(|e| GfxError::Shader(format!("CreateVS(glass_kawase) failed: {e}")))?;
+            device
+                .CreateVertexShader(GLASS_PANEL_VS, None, Some(&mut vs_panel))
+                .map_err(|e| GfxError::Shader(format!("CreateVS(glass_panel) failed: {e}")))?;
+            device
+                .CreatePixelShader(GLASS_DOWNSAMPLE_PS, None, Some(&mut ps_downsample))
+                .map_err(|e| GfxError::Shader(format!("CreatePS(PSDownsample) failed: {e}")))?;
+            device
+                .CreatePixelShader(GLASS_UPSAMPLE_PS, None, Some(&mut ps_upsample))
+                .map_err(|e| GfxError::Shader(format!("CreatePS(PSUpsample) failed: {e}")))?;
+            device
+                .CreatePixelShader(GLASS_COMPOSITE_PS, None, Some(&mut ps_composite))
+                .map_err(|e| GfxError::Shader(format!("CreatePS(PSGlassComposite) failed: {e}")))?;
+        }
+
+        let cb_kawase = create_constant_buffer::<KawaseParams>(device)?;
+        let cb_glass = create_constant_buffer::<GlassCompositeParams>(device)?;
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut sampler_linear_clamp: Option<ID3D11SamplerState> = None;
+        unsafe {
+            device
+                .CreateSamplerState(&samp_desc, Some(&mut sampler_linear_clamp))
+                .map_err(|e| GfxError::DeviceInit(format!("Glass sampler failed: {e}")))?;
+        }
+
+        let rast_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            DepthClipEnable: false.into(),
+            ..Default::default()
+        };
+        let mut rasterizer: Option<ID3D11RasterizerState> = None;
+        unsafe {
+            device
+                .CreateRasterizerState(&rast_desc, Some(&mut rasterizer))
+                .map_err(|e| GfxError::DeviceInit(format!("Glass rasterizer failed: {e}")))?;
+        }
+
+        let mut replace_desc = D3D11_BLEND_DESC::default();
+        replace_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: false.into(),
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            ..Default::default()
+        };
+        let mut blend_replace: Option<ID3D11BlendState> = None;
+        unsafe {
+            device
+                .CreateBlendState(&replace_desc, Some(&mut blend_replace))
+                .map_err(|e| GfxError::DeviceInit(format!("Glass replace blend failed: {e}")))?;
+        }
+
+        // Premultiplied alpha Porter-Duff SRC_OVER blend state for SDF glass pills + soft shadow.
+        let mut premul_desc = D3D11_BLEND_DESC::default();
+        premul_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut blend_premul: Option<ID3D11BlendState> = None;
+        unsafe {
+            device
+                .CreateBlendState(&premul_desc, Some(&mut blend_premul))
+                .map_err(|e| GfxError::DeviceInit(format!("Glass premul blend failed: {e}")))?;
+        }
+
+        let mut pass = Self {
+            vs_fullscreen: vs_fullscreen.unwrap(),
+            vs_panel: vs_panel.unwrap(),
+            ps_downsample: ps_downsample.unwrap(),
+            ps_upsample: ps_upsample.unwrap(),
+            ps_composite: ps_composite.unwrap(),
+            cb_kawase,
+            cb_glass,
+            sampler_linear_clamp: sampler_linear_clamp.unwrap(),
+            rasterizer: rasterizer.unwrap(),
+            blend_replace: blend_replace.unwrap(),
+            blend_premul: blend_premul.unwrap(),
+            capture_tex: None,
+            half_tex: None,
+            quarter_tex: None,
+            up_half_tex: None,
+            cached_size: (0, 0),
+            cached_format: format,
+        };
+        pass.ensure_targets(device, width, height, format)?;
+        Ok(pass)
+    }
+
+    pub fn ensure_targets(
+        &mut self,
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<(), GfxError> {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.cached_size == (w, h) && self.cached_format == format && self.capture_tex.is_some()
+        {
+            return Ok(());
+        }
+
+        let half_w = (w / 2).max(1);
+        let half_h = (h / 2).max(1);
+        let q_w = (w / 4).max(1);
+        let q_h = (h / 4).max(1);
+
+        self.capture_tex = Some(OffscreenTarget::new(device, w, h, format)?);
+        self.half_tex = Some(OffscreenTarget::new(device, half_w, half_h, format)?);
+        self.quarter_tex = Some(OffscreenTarget::new(device, q_w, q_h, format)?);
+        self.up_half_tex = Some(OffscreenTarget::new(device, half_w, half_h, format)?);
+        self.cached_size = (w, h);
+        self.cached_format = format;
+        Ok(())
+    }
+
+    /// Captures the rendered image backbuffer, runs 2x Dual-Kawase Downsample + 2x Upsample,
+    /// and composites every visible frosted glass panel (top pill, bottom pill, toast, drawer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_panels(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        backbuffer: &ID3D11Texture2D,
+        backbuffer_rtv: &ID3D11RenderTargetView,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        is_scrgb: bool,
+        layout: &HudLayout,
+    ) -> Result<(), GfxError> {
+        if !layout.has_visible_glass() {
+            return Ok(());
+        }
+
+        let _span = vitro_trace::span("gfx", "GlassHudPass::render_panels");
+        self.ensure_targets(device, width, height, format)?;
+
+        let capture = self.capture_tex.as_ref().unwrap();
+        let half = self.half_tex.as_ref().unwrap();
+        let quarter = self.quarter_tex.as_ref().unwrap();
+        let up_half = self.up_half_tex.as_ref().unwrap();
+
+        // 1. Copy rendered image backbuffer into SRV-readable capture texture (~0.03 ms GPU blit).
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            context.CopyResource(&capture.texture, backbuffer);
+            context.RSSetState(&self.rasterizer);
+            context.OMSetBlendState(&self.blend_replace, None, 0xFFFF_FFFF);
+            context.IASetInputLayout(None);
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vs_fullscreen, None);
+            context.PSSetSamplers(0, Some(&[Some(self.sampler_linear_clamp.clone())]));
+        }
+
+        // 2. Dual-Kawase 2-pass Downsample (full -> 1/2 -> 1/4)
+        self.run_kawase_step(context, capture, half, &self.ps_downsample, 1.25)?;
+        self.run_kawase_step(context, half, quarter, &self.ps_downsample, 1.75)?;
+
+        // 3. Dual-Kawase 2-pass Tent Upsample (1/4 -> 1/2 -> 1/2 refined)
+        self.run_kawase_step(context, quarter, up_half, &self.ps_upsample, 1.75)?;
+        self.run_kawase_step(context, up_half, half, &self.ps_upsample, 1.25)?;
+
+        // 4. Composite SDF Frosted Glass Panels onto backbuffer using premultiplied alpha blending.
+        let full_vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: width.max(1) as f32,
+            Height: height.max(1) as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+
+        unsafe {
+            context.OMSetRenderTargets(Some(&[Some(backbuffer_rtv.clone())]), None);
+            context.RSSetViewports(Some(&[full_vp]));
+            context.OMSetBlendState(&self.blend_premul, None, 0xFFFF_FFFF);
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            context.VSSetShader(&self.vs_panel, None);
+            context.PSSetShader(&self.ps_composite, None);
+            context.PSSetShaderResources(0, Some(&[Some(half.srv.clone())]));
+        }
+
+        let s = layout.dpi_scale;
+        let flags = if is_scrgb { GLASS_FLAG_OUTPUT_SCRGB } else { 0 };
+        let vp_size = [width.max(1) as f32, height.max(1) as f32];
+
+        // Dark Windows 11 glass recipe from Master Plan §3.3
+        let draw_panel = |rect: RectF,
+                          radius_px: f32,
+                          tint: [f32; 4],
+                          opacity: f32,
+                          shadow_radius: f32|
+         -> Result<(), GfxError> {
+            let params = GlassCompositeParams {
+                viewport_size: vp_size,
+                rect_min_px: [rect.x, rect.y],
+                rect_size_px: [rect.w, rect.h],
+                corner_radius_px: radius_px,
+                border_width_px: (1.0 * s).max(1.0),
+                tint_color: tint,
+                rim_top_color: [1.0, 1.0, 1.0, 0.24],
+                rim_bottom_color: [1.0, 1.0, 1.0, 0.05],
+                shadow_color: [0.0, 0.0, 0.0, 0.34],
+                shadow_offset_px: [0.0, 4.0 * s],
+                shadow_radius_px: shadow_radius,
+                vibrancy: 1.25,
+                grain_strength: 1.25 / 255.0,
+                opacity,
+                flags,
+                _pad: 0.0,
+            };
+            update_constant_buffer(context, &self.cb_glass, &params)?;
+            unsafe {
+                context.VSSetConstantBuffers(1, Some(&[Some(self.cb_glass.clone())]));
+                context.PSSetConstantBuffers(1, Some(&[Some(self.cb_glass.clone())]));
+                context.Draw(4, 0);
+            }
+            Ok(())
+        };
+
+        if let Some(rect) = layout.top_pill {
+            draw_panel(
+                rect,
+                rect.h * 0.5,
+                [0.071, 0.071, 0.086, 0.56],
+                layout.top_pill_opacity,
+                14.0 * s,
+            )?;
+        }
+        if let Some(rect) = layout.bottom_pill {
+            draw_panel(
+                rect,
+                rect.h * 0.5,
+                [0.071, 0.071, 0.086, 0.58],
+                layout.bottom_pill_opacity,
+                16.0 * s,
+            )?;
+        }
+        if let Some(rect) = layout.toast_pill {
+            draw_panel(
+                rect,
+                rect.h * 0.5,
+                [0.086, 0.090, 0.114, 0.72],
+                layout.toast_opacity,
+                14.0 * s,
+            )?;
+        }
+        if let Some(rect) = layout.inspector_drawer {
+            draw_panel(
+                rect,
+                16.0 * s,
+                [0.067, 0.071, 0.090, 0.64],
+                layout.inspector_opacity,
+                20.0 * s,
+            )?;
+        }
+
+        // Unbind blurred SRV so `half_tex` can be bound as RTV cleanly next frame.
+        unsafe {
+            context.PSSetShaderResources(0, Some(&[None]));
+        }
+
+        Ok(())
+    }
+
+    fn run_kawase_step(
+        &self,
+        context: &ID3D11DeviceContext,
+        src: &OffscreenTarget,
+        dst: &OffscreenTarget,
+        ps: &ID3D11PixelShader,
+        offset: f32,
+    ) -> Result<(), GfxError> {
+        let params = KawaseParams {
+            texel_size: [
+                1.0 / src.width.max(1) as f32,
+                1.0 / src.height.max(1) as f32,
+            ],
+            offset,
+            _pad: 0.0,
+        };
+        update_constant_buffer(context, &self.cb_kawase, &params)?;
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: dst.width.max(1) as f32,
+            Height: dst.height.max(1) as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+
+        unsafe {
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(Some(&[Some(dst.rtv.clone())]), None);
+            context.RSSetViewports(Some(&[vp]));
+            context.PSSetShader(ps, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.cb_kawase.clone())]));
+            context.PSSetShaderResources(0, Some(&[Some(src.srv.clone())]));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
+    }
+}

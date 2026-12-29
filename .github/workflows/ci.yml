@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Pure-Rust Audit, Unit & WARP Visual Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Windows manifest, package templates & scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host 'Validating packaging/vitro.manifest (XML)...'
+          [void][xml](Get-Content -Raw -Path 'packaging/vitro.manifest')
+
+          Write-Host 'Validating packaging/scoop/vitro.json (JSON)...'
+          $null = Get-Content -Raw -Path 'packaging/scoop/vitro.json' | ConvertFrom-Json
+
+          Write-Host 'Validating benches/startup_race.ps1 (PowerShell syntax)...'
+          $tokens = $null
+          $errors = $null
+          $fullPath = (Resolve-Path 'benches/startup_race.ps1').Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($fullPath, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          Write-Host 'All packaging manifests and scripts parsed cleanly.'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Lint workspace (clippy -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Audit pure-Rust dependency tree (zero C/C++ build crates)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tree = cargo tree --workspace --prefix none
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $forbidden = @('cc ', 'cmake ', 'nasm-rs ', 'vcpkg ', 'pkg-config ')
+          foreach ($crate in $forbidden) {
+            $hits = $tree | Where-Object { $_ -like "$crate*" }
+            if ($hits) {
+              throw "Forbidden C/C++ build dependency detected in cargo tree: $($hits -join ', ')"
+            }
+          }
+          Write-Host 'Verified: zero C/C++/CMake/NASM/vcpkg build crates in workspace.'
+
+      - name: Run unit tests across all crates
+        run: cargo test --workspace --lib --bins
+
+      - name: Run vitro-decode format & prefetcher integration tests
+        run: cargo test -p vitro-decode --tests
+
+      - name: Run headless D3D11 WARP visual & compute regression suite
+        env:
+          VITRO_FORCE_WARP: "1"
+          RUST_BACKTRACE: "1"
+        run: cargo test -p vitro-gfx --test warp_visual -- --nocapture
+
+      - name: Run full workspace test suite
+        env:
+          VITRO_FORCE_WARP: "1"
+        run: cargo test --workspace
+
+      - name: Upload visual regression diffs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-regression-diffs
+          path: |
+            visual-diffs/
+            **/*_diff.png
+            **/*_actual.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+  binary-size-gate:
+    name: Release Binary Size Gate (<= 4.5 MB) & CLI Smoke Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-size-gate
+
+      - name: Build release binary (vitro.exe)
+        run: cargo build --release --locked --package vitro-app --bin vitro
+
+      - name: Enforce binary size gate (<= 4.5 MB), verify imports & smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $exePath = 'target/release/vitro.exe'
+          if (-not (Test-Path $exePath)) {
+            throw "Release binary not found at $exePath"
+          }
+
+          $file = Get-Item $exePath
+          $bytes = $file.Length
+          $mb = [math]::Round($bytes / 1MB, 3)
+          $goalBytes = [int64](4.0 * 1MB)
+          $maxBytes  = [int64](4.5 * 1MB)
+
+          $status = if ($bytes -le $goalBytes) {
+            'PASS (within 4.0 MB target)'
+          } elseif ($bytes -le $maxBytes) {
+            'WARN (above 4.0 MB target, within 4.5 MB gate)'
+          } else {
+            'FAIL (exceeds 4.5 MB hard gate)'
+          }
+
+          $summary = @(
+            '### Release Binary Size Gate'
+            ''
+            '| Artifact | Size (MB) | Size (Bytes) | Target | Hard Gate | Status |'
+            '|---|---:|---:|---:|---:|---|'
+            "| ``$($file.Name)`` | **$mb MB** | $bytes | <= 4.000 MB | <= 4.500 MB | $status |"
+          )
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host "Binary: $($file.FullName) -> $mb MB ($bytes bytes) [$status]"
+
+          # Verify zero runtime dependency on d3dcompiler_47.dll (shaders are precompiled to DXBC)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC') -Filter 'dumpbin.exe' -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+                Select-Object -First 1
+              if ($dumpbin) {
+                $imports = & $dumpbin.FullName /imports $file.FullName
+                if ($imports -match 'd3dcompiler_47\.dll') {
+                  throw 'Release binary imports d3dcompiler_47.dll! HLSL shaders must be precompiled at build time.'
+                }
+                Write-Host 'Verified: zero runtime import of d3dcompiler_47.dll.'
+              }
+            }
+          }
+
+          # CLI & headless WARP --trace-json smoke test
+          $ver = & $file.FullName --version
+          if ($LASTEXITCODE -ne 0 -or -not ($ver -match '^vitro ')) {
+            throw "Unexpected --version output: $ver"
+          }
+          Write-Host "CLI --version OK: $ver"
+
+          $tmpPng = Join-Path $env:RUNNER_TEMP 'ci_smoke.png'
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap(256, 256)
+          $bmp.Save($tmpPng, [System.Drawing.Imaging.ImageFormat]::Png)
+          $bmp.Dispose()
+
+          $traceRaw = & $file.FullName --warp --trace-json --trace-exit $tmpPng
+          if ($LASTEXITCODE -ne 0) {
+            throw "vitro.exe --warp --trace-json --trace-exit failed with code $LASTEXITCODE"
+          }
+          $traceObj = $traceRaw | ConvertFrom-Json
+          if ($null -eq $traceObj.t4_first_pixel_ms -or $traceObj.inspector_triggered -ne $false) {
+            throw "Unexpected --trace-json payload: $traceRaw"
+          }
+          Write-Host "WARP smoke trace OK: t4=$($traceObj.t4_first_pixel_ms) ms, inspector_triggered=$($traceObj.inspector_triggered)"
+
+          if ($bytes -gt $maxBytes) {
+            throw "Binary size gate FAILED: $mb MB ($bytes bytes) exceeds 4.5 MB ($maxBytes bytes)."
+          }
+          if ($bytes -gt $goalBytes) {
+            Write-Host "::warning::Binary size $mb MB exceeds 4.0 MB goal (hard ceiling is 4.5 MB)."
+          }

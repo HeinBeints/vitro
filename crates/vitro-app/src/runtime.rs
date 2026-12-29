@@ -1,0 +1,1088 @@
+//! 3-Phase First-Pixel-First runtime loop and Warm Standby daemon orchestration.
+//!
+//! - **Phase 0**: Parallel Win32/DWM hidden window + D3D11/DirectComposition swapchain alongside
+//!   background mmap + SIMD decode → GPU upload → first `Present()` + `DComp::Commit()` → `ShowWindow` (zero white flash).
+//! - **Phase 1**: Non-blocking post-paint hydration (`vitro.toml`, Direct2D/DirectWrite + Dual-Kawase
+//!   frosted glass HUD, `DecodePool` ring-buffer prefetcher, `FileWorker` Explorer natural folder scan).
+//! - **Phase 2**: Lazy on-demand Option 2 GPU Inspector (`0 ms` cost until triggered).
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::thread;
+use std::time::SystemTime;
+
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use vitro_core::{
+    AppCommand, AppEvent, DecodePriority, DecodedImage, ImageSourceFormat, ToastKind, Viewport,
+    VitroConfig, WindowBackdrop, WindowMode,
+};
+use vitro_decode::{DecodePool, DecodePoolEvent, HybridDecoder, ImageDecoder, PrefetchConfig};
+use vitro_gfx::{D3D11Renderer, HudLayout, RendererBackend, RendererConfig, VitroRenderer};
+use vitro_trace::{mark_phase, record_frame_us, startup_report, FrameTimer, StartupPhase};
+use vitro_win32::{
+    copy_decoded_image, copy_text, default_pipe_name, enable_per_monitor_dpi_v2, paste_image,
+    register_current_exe, try_send_open_request, ClipboardContent, IpcOpenRequest, IpcServer,
+    MouseButton, VitroWindow, WaitOutcome, WindowConfig, WindowEvent,
+};
+
+use crate::cli::CliArgs;
+use crate::controller::AppController;
+use crate::file_worker::{FileWorker, FileWorkerTask};
+use crate::hud_interact::{
+    apply_slider_value, cursor_for_hud_control, handle_hud_click, hit_test_region_for_layout,
+    ActiveSlider, HudWindowEffect,
+};
+use crate::input::action_from_win32_key;
+use crate::shortcuts::Action;
+
+/// Runs Vitro in standard single-launch mode (or hands off `<1 ms` to a Warm Standby daemon if active).
+pub fn run_viewer(args: CliArgs) -> Result<(), String> {
+    // Fast-path Warm Standby IPC handoff (<1 ms) before touching Win32 window or D3D11!
+    if !args.force_warp && !args.trace_exit {
+        if let Some(ref path) = args.image_path {
+            let req = IpcOpenRequest::new(path.clone(), WindowMode::Reuse, args.trace_startup);
+            if let Ok(Some(_ack)) = try_send_open_request(&default_pipe_name(), &req) {
+                return Ok(());
+            }
+        }
+    }
+
+    enable_per_monitor_dpi_v2();
+
+    // -----------------------------------------------------------------------
+    // PHASE 0: Parallel Critical Path (Win32 + D3D11/DComp || File mmap + SIMD Decode)
+    // -----------------------------------------------------------------------
+    let phase0_decode_rx: Option<Receiver<Result<DecodedImage, String>>> =
+        args.image_path.clone().map(|path| {
+            let (tx, rx) = bounded(1);
+            let _ = thread::Builder::new()
+                .name("vitro-phase0-decode".into())
+                .spawn(move || {
+                    let res = HybridDecoder::new()
+                        .decode_file(&path, false)
+                        .map_err(|e| e.to_string());
+                    mark_phase(StartupPhase::T3DecodeReady);
+                    let _ = tx.send(res);
+                });
+            rx
+        });
+
+    let initial_title = args
+        .image_path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| format!("{n} — Vitro"))
+        .unwrap_or_else(|| "Vitro".to_string());
+
+    let window = VitroWindow::create(WindowConfig {
+        title: initial_title,
+        width: 1280,
+        height: 800,
+        backdrop: WindowBackdrop::Acrylic,
+        initially_hidden: true,
+    })
+    .map_err(|e| format!("failed to create Win32 window: {e}"))?;
+    mark_phase(StartupPhase::T1WindowReady);
+
+    let (init_w, init_h) = window.client_size();
+    let init_dpi = window.dpi();
+
+    let backend = if args.force_warp {
+        RendererBackend::WarpOffscreen
+    } else {
+        RendererBackend::Hardware
+    };
+
+    let mut renderer = D3D11Renderer::new(RendererConfig {
+        hwnd: if args.force_warp {
+            0
+        } else {
+            window.raw_handle().0
+        },
+        width: init_w.max(1),
+        height: init_h.max(1),
+        dpi: init_dpi,
+        backend,
+        prefer_hdr_scrgb: true,
+    })
+    .map_err(|e| format!("failed to initialize D3D11 renderer: {e}"))?;
+
+    let mut controller = AppController::new(
+        VitroConfig::default(),
+        Viewport::new(init_w.max(1) as f32, init_h.max(1) as f32),
+        init_dpi,
+    );
+    controller.state.monitor_is_hdr = renderer.display_caps().is_hdr;
+
+    if let Some(ref path) = args.image_path {
+        let _ = controller.open_initial_file(path.clone());
+    }
+
+    // Wait for parallel Phase 0 decode (often already finished during D3D11CreateDevice!)
+    if let Some(rx) = phase0_decode_rx {
+        match rx.recv() {
+            Ok(Ok(img)) => {
+                controller.state.on_image_loaded(&img, true);
+                renderer
+                    .upload_image(&img)
+                    .map_err(|e| format!("Phase 0 texture upload failed: {e}"))?;
+                controller.current_image = Some(img);
+            }
+            Ok(Err(err)) => {
+                controller
+                    .state
+                    .hud
+                    .show_toast(format!("Load failed: {err}"), ToastKind::Error);
+            }
+            Err(_) => {}
+        }
+    }
+
+    // Phase 0 First Present (`t4`) BEFORE `ShowWindow` -> ZERO WHITE FLASH!
+    renderer
+        .render_frame(&controller.state)
+        .map_err(|e| format!("Phase 0 first present failed: {e}"))?;
+
+    if !args.trace_exit {
+        window.show();
+    }
+
+    // -----------------------------------------------------------------------
+    // PHASE 1: Post-Paint Hydration (Config, D2D/Glass HUD, Prefetcher, Folder Scan)
+    // -----------------------------------------------------------------------
+    hydrate_and_run_loop(window, renderer, controller, args, None)
+}
+
+/// Runs Vitro in opt-in Warm Standby background daemon mode (`vitro.exe --daemon`).
+///
+/// Keeps a pre-warmed hidden Win32 window + D3D11 device idling at 0% CPU and listens on
+/// `\\.\pipe\vitro-ipc-<sid>` for `<5 ms` warm opens.
+pub fn run_warm_standby_daemon(args: CliArgs) -> Result<(), String> {
+    enable_per_monitor_dpi_v2();
+    let cfg = VitroConfig::default_path()
+        .and_then(|p| VitroConfig::load_or_default(&p).ok())
+        .unwrap_or_default();
+
+    let window = VitroWindow::create(WindowConfig {
+        title: "Vitro".to_string(),
+        width: 1280,
+        height: 800,
+        backdrop: cfg.backdrop,
+        initially_hidden: true,
+    })
+    .map_err(|e| format!("failed to create Warm Standby window: {e}"))?;
+
+    let (init_w, init_h) = window.client_size();
+    let init_dpi = window.dpi();
+
+    let backend = if args.force_warp {
+        RendererBackend::WarpOffscreen
+    } else {
+        RendererBackend::Hardware
+    };
+
+    let renderer = D3D11Renderer::new(RendererConfig {
+        hwnd: if args.force_warp {
+            0
+        } else {
+            window.raw_handle().0
+        },
+        width: init_w.max(1),
+        height: init_h.max(1),
+        dpi: init_dpi,
+        backend,
+        prefer_hdr_scrgb: true,
+    })
+    .map_err(|e| format!("failed to initialize Warm Standby D3D11 device: {e}"))?;
+
+    let mut controller = AppController::new(
+        cfg,
+        Viewport::new(init_w.max(1) as f32, init_h.max(1) as f32),
+        init_dpi,
+    );
+    controller.state.monitor_is_hdr = renderer.display_caps().is_hdr;
+
+    let (ipc_tx, ipc_rx) = unbounded::<IpcOpenRequest>();
+    let pipe_name = default_pipe_name();
+    let _ipc_server = IpcServer::start(pipe_name, ipc_tx, Some(window.waker()))
+        .map_err(|e| format!("failed to start Warm Standby IPC server: {e}"))?;
+
+    hydrate_and_run_loop(window, renderer, controller, args, Some(ipc_rx))
+}
+
+fn hydrate_and_run_loop(
+    mut window: VitroWindow,
+    mut renderer: D3D11Renderer,
+    mut controller: AppController,
+    args: CliArgs,
+    daemon_ipc_rx: Option<Receiver<IpcOpenRequest>>,
+) -> Result<(), String> {
+    let is_daemon = daemon_ipc_rx.is_some();
+
+    // Load user `vitro.toml` preferences post-paint (Phase 1)
+    if let Some(cfg) =
+        VitroConfig::default_path().and_then(|p| VitroConfig::load_or_default(&p).ok())
+    {
+        if cfg.backdrop != WindowBackdrop::Acrylic {
+            let _ = window.set_backdrop(cfg.backdrop);
+        }
+        controller.state.hud.backdrop = cfg.default_alpha_backdrop;
+        controller.state.hud.auto_hide_delay_sec = cfg.hud_auto_hide_sec;
+        controller.state.config = cfg;
+    }
+
+    // Hydrate Phase 1 Frosted Glass HUD & Direct2D/DirectWrite overlay
+    let _ = renderer.init_phase1_hud();
+
+    // Wire dynamic `WM_NCHITTEST` callback sharing the latest DPI-aware `HudLayout`
+    let shared_layout = Rc::new(RefCell::new(HudLayout::compute(&controller.state)));
+    {
+        let layout_ref = Rc::clone(&shared_layout);
+        window.set_hit_test_callback(Box::new(move |x, y| {
+            let layout = layout_ref.borrow();
+            hit_test_region_for_layout(&layout, x, y)
+        }));
+    }
+
+    let waker = window.waker();
+    let (event_tx, event_rx) = unbounded::<AppEvent>();
+
+    // Spawn dedicated background Folder & File-Op Worker
+    let file_worker = FileWorker::spawn(event_tx.clone(), waker)
+        .map_err(|e| format!("failed to spawn file worker: {e}"))?;
+
+    // Spawn multi-threaded Decode Pool with directional ring-buffer prefetcher
+    let cache_bytes = controller.state.config.cache_mb.saturating_mul(1024 * 1024);
+    let wake_fn = Arc::new(move || waker.wake());
+    let decode_pool = DecodePool::new(PrefetchConfig {
+        max_memory_bytes: cache_bytes,
+        wakeup: Some(wake_fn),
+        ..Default::default()
+    });
+
+    // Optional Warm Standby IPC listener if enabled via `vitro.toml` (`warm_standby = true`)
+    let mut owned_ipc_server = None;
+    let ipc_rx: Option<Receiver<IpcOpenRequest>> = if let Some(rx) = daemon_ipc_rx {
+        Some(rx)
+    } else if controller.state.config.warm_standby && !args.trace_exit {
+        let (tx, rx) = unbounded::<IpcOpenRequest>();
+        if let Ok(srv) = IpcServer::start(default_pipe_name(), tx, Some(waker)) {
+            owned_ipc_server = Some(srv);
+            Some(rx)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Kick off Phase 1 Explorer-sorted folder scan for the active file
+    if let Some(active_path) = controller.state.folder.current_path().map(PathBuf::from) {
+        file_worker.send(FileWorkerTask::ScanFolder {
+            active_file: active_path,
+        });
+    }
+
+    // If a pro texture format (.dds/.exr/.hdr/.ktx2/.tga) auto-opened the Inspector,
+    // lazily compute its GPU histogram and EXIF now in Phase 1/2.
+    if controller.state.inspector.open {
+        let mut init_insp_cmds = Vec::new();
+        let gen = controller.state.folder.generation();
+        if let Some(path) = controller.state.folder.current_path().map(PathBuf::from) {
+            init_insp_cmds.push(AppCommand::LoadExif {
+                path,
+                generation: gen,
+            });
+        }
+        if controller.current_image.is_some() {
+            init_insp_cmds.push(AppCommand::ComputeHistogram { generation: gen });
+        }
+        execute_commands(
+            init_insp_cmds,
+            &window,
+            &mut renderer,
+            &mut controller,
+            &decode_pool,
+            &file_worker,
+            &event_tx,
+        );
+    }
+
+    mark_phase(StartupPhase::T5Phase1Ready);
+
+    if args.trace_startup {
+        emit_startup_trace(args.trace_json);
+        if args.trace_exit {
+            drop(owned_ipc_server);
+            return Ok(());
+        }
+    }
+
+    // Render one Phase 1 frame so frosted glass HUD pills appear smoothly post-paint
+    if !is_daemon {
+        let _ = renderer.render_frame(&controller.state);
+        *shared_layout.borrow_mut() = renderer.hud_layout().clone();
+    }
+
+    // -----------------------------------------------------------------------
+    // Main Event-Driven Loop (120–240 Hz active / 0% CPU & GPU when idle)
+    // -----------------------------------------------------------------------
+    let mut frame_timer = FrameTimer::start();
+    let mut win_events = Vec::with_capacity(32);
+    let mut dragging_canvas = false;
+    let mut active_slider: Option<ActiveSlider> = None;
+    let mut last_drag_pos = [0.0f32; 2];
+    let mut needs_redraw = !is_daemon;
+    let mut window_visible = !is_daemon;
+    let mut warm_vram_stamp: Option<(PathBuf, u64, Option<SystemTime>)> = controller
+        .current_image
+        .as_ref()
+        .and_then(|img| img.source_path.as_deref())
+        .and_then(file_disk_stamp);
+    let mut running = true;
+
+    while running {
+        // 1. Drain Win32 window messages (reuses `win_events` buffer with zero per-frame alloc)
+        if !window.poll_events(&mut win_events) && !is_daemon {
+            running = false;
+        }
+        for win_ev in win_events.drain(..) {
+            let mut cmds = Vec::new();
+            match win_ev {
+                WindowEvent::CloseRequested => {
+                    if is_daemon {
+                        window.hide();
+                        window_visible = false;
+                        dragging_canvas = false;
+                        active_slider = None;
+                    } else {
+                        running = false;
+                    }
+                }
+                WindowEvent::Destroyed => {
+                    running = false;
+                }
+                WindowEvent::Resized {
+                    width,
+                    height,
+                    dpi,
+                    minimized,
+                } => {
+                    if !minimized && width > 0 && height > 0 {
+                        let _ = renderer.resize(width, height, dpi);
+                        cmds.extend(controller.handle_event(AppEvent::WindowResized {
+                            width,
+                            height,
+                            dpi,
+                        }));
+                        needs_redraw = true;
+                    }
+                }
+                WindowEvent::DpiChanged { dpi, width, height } => {
+                    if width > 0 && height > 0 {
+                        let _ = renderer.resize(width, height, dpi);
+                        cmds.extend(controller.handle_event(AppEvent::WindowResized {
+                            width,
+                            height,
+                            dpi,
+                        }));
+                        needs_redraw = true;
+                    }
+                }
+                WindowEvent::DisplayChanged => {
+                    let caps = renderer.refresh_display_caps();
+                    cmds.extend(controller.handle_event(AppEvent::DisplayHdrChanged {
+                        is_hdr: caps.is_hdr,
+                        max_luminance_nits: caps.max_luminance_nits,
+                    }));
+                }
+                WindowEvent::MouseMove { x, y, .. } => {
+                    if let Some(slider) = active_slider {
+                        let track = match slider {
+                            ActiveSlider::Ev => renderer.hud_layout().ev_slider_track,
+                            ActiveSlider::Gamma => renderer.hud_layout().gamma_slider_track,
+                        };
+                        let t = track.normalized_x(x);
+                        cmds.extend(apply_slider_value(&mut controller, slider, t));
+                        needs_redraw = true;
+                    } else if dragging_canvas {
+                        let dx = x - last_drag_pos[0];
+                        let dy = y - last_drag_pos[1];
+                        last_drag_pos = [x, y];
+                        let (dt, _) = frame_timer.tick();
+                        controller
+                            .state
+                            .camera
+                            .drag_by(dx, dy, dt, controller.state.viewport);
+                        needs_redraw = true;
+                    } else {
+                        let hit = renderer.hit_test_hud(x, y);
+                        let hovered = hit.map(|h| h.control);
+                        renderer.set_hovered_control(hovered);
+                        controller.state.hud.pointer_over_hud = hovered.is_some();
+                        window.set_cursor(cursor_for_hud_control(hovered, false));
+                        controller.update_cursor_probe([x, y]);
+                        needs_redraw = true;
+                    }
+                }
+                WindowEvent::MouseLeave => {
+                    renderer.set_hovered_control(None);
+                    controller.state.hud.pointer_over_hud = false;
+                    controller.state.inspector.cursor_probe = None;
+                    needs_redraw = true;
+                }
+                WindowEvent::CaptureLost => {
+                    if dragging_canvas {
+                        dragging_canvas = false;
+                        controller.state.camera.end_drag(controller.state.viewport);
+                        window.set_cursor(vitro_win32::CursorShape::Arrow);
+                    }
+                    active_slider = None;
+                }
+                WindowEvent::MouseButton {
+                    button,
+                    pressed,
+                    x,
+                    y,
+                    ..
+                } => match button {
+                    MouseButton::Left => {
+                        if pressed {
+                            if let Some(hit) = renderer.hit_test_hud(x, y) {
+                                let (hud_cmds, slider_cap, effect) =
+                                    handle_hud_click(&mut controller, hit);
+                                cmds.extend(hud_cmds);
+                                active_slider = slider_cap;
+                                match effect {
+                                    HudWindowEffect::None => {}
+                                    HudWindowEffect::Minimize => window.minimize(),
+                                    HudWindowEffect::ToggleMaximize => window.toggle_maximize(),
+                                    HudWindowEffect::Close => {
+                                        if is_daemon {
+                                            window.hide();
+                                            window_visible = false;
+                                        } else {
+                                            running = false;
+                                        }
+                                    }
+                                    HudWindowEffect::StartSystemMove => window.start_system_move(),
+                                    HudWindowEffect::RegisterDefaultApp => {
+                                        match register_current_exe(true) {
+                                            Ok(_) => controller.state.hud.show_toast(
+                                                "Registered Vitro (Default Apps opened)",
+                                                ToastKind::Success,
+                                            ),
+                                            Err(e) => controller.state.hud.show_toast(
+                                                format!("Register failed: {e}"),
+                                                ToastKind::Error,
+                                            ),
+                                        }
+                                        needs_redraw = true;
+                                    }
+                                }
+                            } else {
+                                dragging_canvas = true;
+                                last_drag_pos = [x, y];
+                                controller.state.camera.begin_drag();
+                                window.set_cursor(vitro_win32::CursorShape::Move);
+                                needs_redraw = true;
+                            }
+                        } else {
+                            if dragging_canvas {
+                                dragging_canvas = false;
+                                controller.state.camera.end_drag(controller.state.viewport);
+                                window.set_cursor(vitro_win32::CursorShape::Arrow);
+                                needs_redraw = true;
+                            }
+                            active_slider = None;
+                        }
+                    }
+                    MouseButton::Back if pressed => {
+                        cmds.extend(controller.dispatch_action(Action::PrevImage));
+                    }
+                    MouseButton::Forward if pressed => {
+                        cmds.extend(controller.dispatch_action(Action::NextImage));
+                    }
+                    _ => {}
+                },
+                WindowEvent::MouseDoubleClick {
+                    button: MouseButton::Left,
+                    x,
+                    y,
+                    ..
+                } => {
+                    if renderer.hit_test_hud(x, y).is_none() {
+                        controller.last_cursor_px = [x, y];
+                        cmds.extend(controller.dispatch_action(Action::ToggleFitActual));
+                    }
+                }
+                WindowEvent::MouseWheel {
+                    delta,
+                    horizontal,
+                    x,
+                    y,
+                    ..
+                } => {
+                    if !horizontal && delta.abs() > 1e-4 {
+                        let factor = 1.18_f32.powf(delta);
+                        controller.state.camera.zoom_by_at(
+                            factor,
+                            [x, y],
+                            controller.state.viewport,
+                        );
+                        controller.last_cursor_px = [x, y];
+                        needs_redraw = true;
+                    }
+                }
+                WindowEvent::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let insp_ctx = controller.inspector_context_active();
+                    if let Some(action) = action_from_win32_key(key, modifiers, insp_ctx) {
+                        cmds.extend(controller.dispatch_action(action));
+                    }
+                }
+                WindowEvent::FilesDropped(paths) => {
+                    if let Some(first) = paths.into_iter().next() {
+                        cmds.extend(controller.handle_event(AppEvent::IpcOpenFile { path: first }));
+                    }
+                }
+                WindowEvent::PaintRequested => {
+                    needs_redraw = true;
+                }
+                _ => {}
+            }
+
+            if execute_commands(
+                cmds,
+                &window,
+                &mut renderer,
+                &mut controller,
+                &decode_pool,
+                &file_worker,
+                &event_tx,
+            ) {
+                if is_daemon {
+                    window.hide();
+                    window_visible = false;
+                } else {
+                    running = false;
+                }
+            }
+        }
+
+        // 2. Drain background decode pool events
+        while let Some(ev) = decode_pool.try_recv() {
+            let app_ev = match ev {
+                DecodePoolEvent::ImageDecoded { generation, image } => {
+                    // Upload directly to GPU VRAM if this generation is still active!
+                    if generation >= controller.state.folder.generation() {
+                        if let Err(e) = renderer.upload_image(&image) {
+                            warm_vram_stamp = None;
+                            controller
+                                .state
+                                .hud
+                                .show_toast(format!("GPU upload failed: {e}"), ToastKind::Error);
+                        } else {
+                            warm_vram_stamp =
+                                image.source_path.as_deref().and_then(file_disk_stamp);
+                            if let Some(ref p) = image.source_path {
+                                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                                    window.set_title(&format!("{name} — Vitro"));
+                                }
+                            }
+                        }
+                    }
+                    Some(AppEvent::ImageDecoded { generation, image })
+                }
+                DecodePoolEvent::DecodeFailed {
+                    generation,
+                    path,
+                    error,
+                } => Some(AppEvent::DecodeFailed {
+                    generation,
+                    path,
+                    error,
+                }),
+                DecodePoolEvent::ExifLoaded { generation, exif } => {
+                    Some(AppEvent::ExifLoaded { generation, exif })
+                }
+                DecodePoolEvent::PrefetchCached { .. } => None,
+            };
+
+            if let Some(app_ev) = app_ev {
+                let cmds = controller.handle_event(app_ev);
+                if execute_commands(
+                    cmds,
+                    &window,
+                    &mut renderer,
+                    &mut controller,
+                    &decode_pool,
+                    &file_worker,
+                    &event_tx,
+                ) {
+                    running = false;
+                }
+                needs_redraw = true;
+            }
+        }
+
+        // 3. Drain FileWorker & internal AppEvents
+        while let Ok(app_ev) = event_rx.try_recv() {
+            let cmds = controller.handle_event(app_ev);
+            if execute_commands(
+                cmds,
+                &window,
+                &mut renderer,
+                &mut controller,
+                &decode_pool,
+                &file_worker,
+                &event_tx,
+            ) {
+                running = false;
+            }
+            needs_redraw = true;
+        }
+
+        // 4. Drain Warm Standby IPC open requests (<5 ms warm open!)
+        if let Some(ref rx) = ipc_rx {
+            while let Ok(req) = rx.try_recv() {
+                if req.trace_startup {
+                    vitro_trace::global().reset();
+                    if req.client_qpc_ticks > 0 {
+                        vitro_trace::global()
+                            .mark_phase_at(StartupPhase::T0MainEntry, req.client_qpc_ticks);
+                    } else {
+                        mark_phase(StartupPhase::T0MainEntry);
+                    }
+                    mark_phase(StartupPhase::T1WindowReady);
+                    mark_phase(StartupPhase::T2GpuReady);
+                }
+
+                let gen = controller.state.folder.set_single_active(req.path.clone());
+                decode_pool.cancel_stale(gen);
+
+                if !window_visible {
+                    // Avoid stalling up to 16.7 ms on 60 Hz VSync when revealing Warm Standby.
+                    renderer.request_immediate_present();
+                }
+
+                let req_stamp = file_disk_stamp(&req.path);
+                let vram_hit = req_stamp.is_some()
+                    && warm_vram_stamp == req_stamp
+                    && renderer.has_active_image()
+                    && controller
+                        .current_image
+                        .as_ref()
+                        .and_then(|img| img.source_path.as_deref())
+                        == Some(req.path.as_path());
+
+                let mut load_succeeded = false;
+                if vram_hit {
+                    // Already decoded & resident in VRAM and unchanged on disk (0.0 ms decode/upload!)
+                    mark_phase(StartupPhase::T3DecodeReady);
+                    controller
+                        .state
+                        .camera
+                        .fit_to_viewport(controller.state.viewport, true);
+                    controller.state.hud.on_pointer_activity();
+                    if controller.state.config.auto_open_inspector_for_pro_formats
+                        && controller
+                            .state
+                            .active_image
+                            .as_ref()
+                            .is_some_and(|m| m.container.is_inspector_format())
+                    {
+                        controller.state.inspector.open_drawer();
+                    }
+                    load_succeeded = true;
+                } else {
+                    // Check DecodePool ring-buffer cache first before hitting disk synchronously.
+                    let decoded_result: Result<DecodedImage, String> =
+                        if let Some(cached) = decode_pool.get_cached(&req.path) {
+                            Ok((*cached).clone())
+                        } else {
+                            HybridDecoder::new()
+                                .decode_file(&req.path, false)
+                                .map_err(|e| e.to_string())
+                        };
+
+                    match decoded_result {
+                        Ok(img) => {
+                            mark_phase(StartupPhase::T3DecodeReady);
+                            if let Some(name) = req.path.file_name().and_then(|n| n.to_str()) {
+                                window.set_title(&format!("{name} — Vitro"));
+                            }
+                            controller.state.on_image_loaded(&img, true);
+                            match renderer.upload_image(&img) {
+                                Ok(()) => {
+                                    warm_vram_stamp = req_stamp;
+                                    controller.current_image = Some(img);
+                                    load_succeeded = true;
+                                }
+                                Err(e) => {
+                                    warm_vram_stamp = None;
+                                    controller.state.hud.show_toast(
+                                        format!("GPU upload failed: {e}"),
+                                        ToastKind::Error,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            mark_phase(StartupPhase::T3DecodeReady);
+                            let name = req
+                                .path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image");
+                            controller.state.hud.show_toast(
+                                format!("Failed to load {name}: {err}"),
+                                ToastKind::Error,
+                            );
+                        }
+                    }
+                }
+
+                // Present BEFORE showing the window so reveal has zero white flash & hits Present(0,0).
+                let _ = renderer.render_frame(&controller.state);
+                *shared_layout.borrow_mut() = renderer.hud_layout().clone();
+                mark_phase(StartupPhase::T4FirstPresent);
+
+                if !window_visible {
+                    window.show();
+                    window_visible = true;
+                }
+
+                // Hydrate lazy Option 2 Inspector (EXIF + GPU Histogram) when auto-opened on pro formats.
+                if load_succeeded && controller.state.inspector.open {
+                    let insp_cmds = controller.request_inspector_hydration();
+                    execute_commands(
+                        insp_cmds,
+                        &window,
+                        &mut renderer,
+                        &mut controller,
+                        &decode_pool,
+                        &file_worker,
+                        &event_tx,
+                    );
+                }
+
+                file_worker.send(FileWorkerTask::ScanFolder {
+                    active_file: req.path,
+                });
+                if req.trace_startup {
+                    mark_phase(StartupPhase::T5Phase1Ready);
+                    emit_startup_trace(args.trace_json);
+                }
+                needs_redraw = true;
+            }
+        }
+        if !renderer.has_active_image() {
+            warm_vram_stamp = None;
+        }
+
+        if !running {
+            break;
+        }
+
+        // 5. Advance springs, HUD fade/toasts, and animated GIF/WebP frames
+        let (dt_sec, frame_us) = frame_timer.tick();
+        let animating = if window_visible {
+            let mut active = controller.state.tick(dt_sec);
+            if advance_animation_playback(&mut controller, &mut renderer, dt_sec) {
+                needs_redraw = true;
+                active = true;
+            }
+            active
+        } else {
+            false
+        };
+
+        // 6. Render frame if dirty or animating
+        if window_visible && (needs_redraw || animating) {
+            if let Err(e) = renderer.render_frame(&controller.state) {
+                controller
+                    .state
+                    .hud
+                    .show_toast(format!("Render error: {e}"), ToastKind::Error);
+            } else {
+                *shared_layout.borrow_mut() = renderer.hud_layout().clone();
+                record_frame_us(frame_us);
+            }
+            needs_redraw = false;
+        }
+
+        // 7. Pace active animations via DXGI waitable object OR sleep at 0% CPU when idle!
+        if !window_visible {
+            let _ = vitro_win32::wait_for_events(&[], None);
+            let _ = frame_timer.tick();
+        } else if animating {
+            let dxgi_wait = renderer.frame_latency_waitable_handle();
+            if dxgi_wait != 0 {
+                let _ = vitro_win32::wait_for_events(&[dxgi_wait], Some(16));
+            } else {
+                let _ = vitro_win32::wait_for_events(&[], Some(4));
+            }
+        } else {
+            // Compute optional auto-hide timeout so HUD still fades cleanly without spinning!
+            let timeout_ms =
+                if controller.state.hud.visible && !controller.state.hud.pointer_over_hud {
+                    let rem = (controller.state.hud.auto_hide_delay_sec
+                        - controller.state.hud.idle_timer_sec)
+                        .max(0.05);
+                    Some((rem * 1000.0).ceil() as u32)
+                } else {
+                    None
+                };
+            if let Ok(WaitOutcome::Timeout) = vitro_win32::wait_for_events(&[], timeout_ms) {
+                // Trigger auto-hide fade cleanly
+                controller.state.hud.idle_timer_sec = controller.state.hud.auto_hide_delay_sec;
+                needs_redraw = true;
+            }
+            // Reset frame timer after idle sleep so next interaction has clean small `dt`.
+            let _ = frame_timer.tick();
+        }
+    }
+
+    drop(owned_ipc_server);
+    Ok(())
+}
+
+/// Executes emitted [`AppCommand`]s across `vitro-win32`, `vitro-decode`, `vitro-gfx`, and `FileWorker`.
+/// Returns `true` if `AppCommand::CloseWindow` was requested.
+fn execute_commands(
+    commands: Vec<AppCommand>,
+    window: &VitroWindow,
+    renderer: &mut D3D11Renderer,
+    controller: &mut AppController,
+    decode_pool: &DecodePool,
+    file_worker: &FileWorker,
+    event_tx: &Sender<AppEvent>,
+) -> bool {
+    let mut close_requested = false;
+    let mut prefetch_targets: Vec<PathBuf> = Vec::new();
+    let mut prefetch_gen = controller.state.folder.generation();
+
+    for cmd in commands {
+        match cmd {
+            AppCommand::DecodeFile {
+                path,
+                generation,
+                priority,
+                load_exif,
+            } => match priority {
+                DecodePriority::Immediate => {
+                    decode_pool.request_decode(path, generation, load_exif);
+                }
+                DecodePriority::Prefetch => {
+                    prefetch_gen = generation;
+                    prefetch_targets.push(path);
+                }
+            },
+            AppCommand::DecodeBytes {
+                bytes, generation, ..
+            } => {
+                decode_pool.request_decode_bytes(
+                    bytes,
+                    ImageSourceFormat::Clipboard,
+                    generation,
+                    true,
+                );
+            }
+            AppCommand::CancelStaleDecodes { min_generation } => {
+                decode_pool.cancel_stale(min_generation);
+            }
+            AppCommand::ScanFolder { active_file } => {
+                file_worker.send(FileWorkerTask::ScanFolder { active_file });
+            }
+            AppCommand::LoadExif { path, generation } => {
+                decode_pool.request_exif(path, generation);
+            }
+            AppCommand::ComputeHistogram { generation } => {
+                if controller.current_image.is_some() {
+                    let insp = &controller.state.inspector;
+                    if let Ok(hist) = renderer.compute_histogram_with_params(
+                        insp.ev_exposure,
+                        insp.gamma,
+                        insp.tone_map,
+                        insp.mip_level,
+                    ) {
+                        let _ = event_tx.send(AppEvent::HistogramComputed {
+                            generation,
+                            histogram: Box::new(hist),
+                        });
+                    }
+                }
+            }
+            AppCommand::DeleteToRecycleBin { path, folder_index } => {
+                file_worker.send(FileWorkerTask::DeleteToRecycleBin { path, folder_index });
+            }
+            AppCommand::CullFile {
+                source,
+                dest_dir,
+                mode,
+                slot,
+                folder_index,
+            } => {
+                file_worker.send(FileWorkerTask::CullFile {
+                    source,
+                    dest_dir,
+                    mode,
+                    slot,
+                    folder_index,
+                });
+            }
+            AppCommand::ExecuteUndo { command } => {
+                file_worker.send(FileWorkerTask::ExecuteUndo { command });
+            }
+            AppCommand::CopyImageToClipboard => {
+                if let Some(ref img) = controller.current_image {
+                    match copy_decoded_image(img) {
+                        Ok(()) => controller
+                            .state
+                            .hud
+                            .show_toast("Copied image to clipboard", ToastKind::Success),
+                        Err(e) => controller
+                            .state
+                            .hud
+                            .show_toast(format!("Copy image failed: {e}"), ToastKind::Error),
+                    }
+                }
+            }
+            AppCommand::CopyTextToClipboard { text, toast } => match copy_text(&text) {
+                Ok(()) => controller.state.hud.show_toast(toast, ToastKind::Success),
+                Err(e) => controller
+                    .state
+                    .hud
+                    .show_toast(format!("Copy failed: {e}"), ToastKind::Error),
+            },
+            AppCommand::PasteImageFromClipboard => match paste_image() {
+                Ok(Some(ClipboardContent::Image {
+                    width,
+                    height,
+                    rgba8,
+                })) => {
+                    let img = DecodedImage::from_rgba8(
+                        width,
+                        height,
+                        rgba8.clone(),
+                        ImageSourceFormat::Clipboard,
+                        true,
+                    );
+                    if renderer.upload_image(&img).is_ok() {
+                        let _ = event_tx.send(AppEvent::ClipboardImageReady {
+                            width,
+                            height,
+                            rgba8,
+                        });
+                    }
+                }
+                Ok(Some(ClipboardContent::Files(files))) => {
+                    if let Some(first) = files.into_iter().next() {
+                        let _ = event_tx.send(AppEvent::IpcOpenFile { path: first });
+                    }
+                }
+                Ok(None) => {
+                    controller
+                        .state
+                        .hud
+                        .show_toast("No image in clipboard", ToastKind::Info);
+                }
+                Err(e) => {
+                    controller
+                        .state
+                        .hud
+                        .show_toast(format!("Paste failed: {e}"), ToastKind::Error);
+                }
+            },
+            AppCommand::SetAlwaysOnTop(pinned) => {
+                window.set_always_on_top(pinned);
+            }
+            AppCommand::SetFullscreen(fs) => {
+                window.set_fullscreen(fs);
+            }
+            AppCommand::ClearImage => {
+                renderer.clear_image();
+            }
+            AppCommand::RequestRedraw => {}
+            AppCommand::CloseWindow => {
+                close_requested = true;
+            }
+        }
+    }
+
+    if !prefetch_targets.is_empty() {
+        let active = controller.state.folder.current_path().map(PathBuf::from);
+        decode_pool.schedule_prefetch_targets(active, prefetch_targets, prefetch_gen);
+    }
+
+    close_requested
+}
+
+/// Advances animated GIF/WebP playback timer and uploads the next frame to the GPU when due.
+fn advance_animation_playback(
+    controller: &mut AppController,
+    renderer: &mut D3D11Renderer,
+    dt_sec: f32,
+) -> bool {
+    let Some(img) = &controller.current_image else {
+        return false;
+    };
+    let Some(anim) = &img.animation else {
+        return false;
+    };
+    if !anim.is_animated() {
+        return false;
+    }
+
+    let count = anim.frame_count();
+    let idx = controller.state.hud.current_anim_frame % count;
+
+    if controller.state.hud.playback_paused {
+        // Upload paused frame if stepped via ',' / '.'
+        if controller.state.hud.anim_elapsed_ms == 0.0 {
+            let f = &anim.frames[idx];
+            let _ = renderer.update_animation_frame(f.width, f.height, &f.rgba8);
+            controller.state.hud.anim_elapsed_ms = 0.001;
+            return true;
+        }
+        return false;
+    }
+
+    let delay_ms = anim.frames[idx].delay_ms.max(16) as f32;
+    controller.state.hud.anim_elapsed_ms += dt_sec * 1000.0;
+    if controller.state.hud.anim_elapsed_ms >= delay_ms {
+        controller.state.hud.anim_elapsed_ms -= delay_ms;
+        let next_idx = (idx + 1) % count;
+        controller.state.hud.current_anim_frame = next_idx;
+        let f = &anim.frames[next_idx];
+        let _ = renderer.update_animation_frame(f.width, f.height, &f.rgba8);
+        return true;
+    }
+    false
+}
+
+fn file_disk_stamp(path: &Path) -> Option<(PathBuf, u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((path.to_path_buf(), meta.len(), meta.modified().ok()))
+}
+
+fn emit_startup_trace(as_json: bool) {
+    use std::io::Write as _;
+    let report = startup_report();
+    let mut out = std::io::stdout().lock();
+    if as_json {
+        let _ = writeln!(out, "{}", report.to_json());
+    } else {
+        let _ = write!(out, "{}", report.to_table());
+        let _ = writeln!(out, "{}", report.to_json());
+    }
+    let _ = out.flush();
+}

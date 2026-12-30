@@ -57,6 +57,7 @@ pub fn cursor_for_hud_control(control: Option<HudControl>, dragging_canvas: bool
             | HudControl::KeybindsModalBackground
             | HudControl::ContextMenuBackground
             | HudControl::BottomBarBackground
+            | HudControl::FilmstripBackground
             | HudControl::InspectorDrawerBackground,
         ) => CursorShape::Arrow,
         Some(
@@ -145,6 +146,7 @@ pub fn handle_hud_click(
         | HudControl::KeybindsModalBackground
         | HudControl::ContextMenuBackground
         | HudControl::BottomBarBackground
+        | HudControl::FilmstripBackground
         | HudControl::InspectorDrawerBackground => (Vec::new(), None, HudWindowEffect::None),
         HudControl::SettingsButton => {
             controller.state.hud.context_menu_open = false;
@@ -363,6 +365,32 @@ pub fn handle_hud_click(
             None,
             HudWindowEffect::None,
         ),
+        HudControl::FitToWindowButton => (
+            controller.dispatch_action(Action::FitToViewport),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::FilmstripToggle => (
+            controller.dispatch_action(Action::ToggleFilmstrip),
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::FilmstripItem(idx) => {
+            controller.state.hud.filmstrip_scroll = 0.0;
+            (
+                controller.jump_to_folder_index(idx),
+                None,
+                HudWindowEffect::None,
+            )
+        }
+        HudControl::ToastUndoButton => {
+            controller.state.hud.active_toast = None;
+            (
+                controller.dispatch_action(Action::Undo),
+                None,
+                HudWindowEffect::None,
+            )
+        }
         HudControl::BackdropCycle => (
             controller.dispatch_action(Action::CycleBackdrop),
             None,

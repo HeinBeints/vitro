@@ -119,6 +119,14 @@ impl AppController {
                 self.state.hud.keybinds_open = !self.state.hud.keybinds_open;
                 cmds.push(AppCommand::RequestRedraw);
             }
+            Action::ToggleFilmstrip => {
+                self.state.hud.filmstrip_open = !self.state.hud.filmstrip_open;
+                self.state.hud.filmstrip_scroll = 0.0;
+                if let Some(cmd) = self.queue_visible_filmstrip_thumbs() {
+                    cmds.push(cmd);
+                }
+                cmds.push(AppCommand::RequestRedraw);
+            }
             Action::AdjustUiScale(delta) => {
                 let next = ((self.state.config.ui_scale + delta) * 20.0).round() / 20.0;
                 self.state.config.ui_scale = next.clamp(0.75, 1.75);
@@ -422,6 +430,9 @@ impl AppController {
             } => {
                 self.state.folder.set_entries(entries, active_index);
                 cmds.extend(self.queue_prefetch_commands());
+                if let Some(cmd) = self.queue_visible_filmstrip_thumbs() {
+                    cmds.push(cmd);
+                }
                 cmds.push(AppCommand::RequestRedraw);
             }
             AppEvent::ExifLoaded { generation, exif } => {
@@ -451,7 +462,13 @@ impl AppController {
                     vitro_core::FileAction::CullCopy { .. } => None,
                 };
                 self.state.undo.push(action);
-                self.state.hud.show_toast(message, ToastKind::Success);
+                let clean_msg = message
+                    .trim_end_matches(" (Ctrl+Z to undo)")
+                    .trim_end_matches(" — press Ctrl+Z to undo")
+                    .to_string();
+                self.state
+                    .hud
+                    .show_undo_toast(clean_msg, ToastKind::Success);
 
                 if let Some(idx) = removed_idx {
                     if let Some((_, next_path, gen)) = self.state.folder.remove_at(idx) {
@@ -590,8 +607,50 @@ impl AppController {
                 self.state.hud.update_status = status;
                 cmds.push(AppCommand::RequestRedraw);
             }
+            AppEvent::ThumbnailReady { path, thumb } => {
+                if self.state.filmstrip_thumbs.len() >= 160 {
+                    self.state.filmstrip_thumbs.clear();
+                }
+                self.state.filmstrip_thumbs.insert(path, thumb);
+                cmds.push(AppCommand::RequestRedraw);
+            }
         }
         cmds
+    }
+
+    /// Jumps directly to a folder index (e.g. clicking a Filmstrip thumbnail).
+    pub fn jump_to_folder_index(&mut self, idx: usize) -> Vec<AppCommand> {
+        let mut cmds = Vec::new();
+        if let Some((_, path, gen)) = self.state.folder.jump_to(idx) {
+            let path = path.to_path_buf();
+            cmds.extend(self.request_active_and_prefetch(path, gen));
+            if let Some(tcmd) = self.queue_visible_filmstrip_thumbs() {
+                cmds.push(tcmd);
+            }
+        }
+        cmds
+    }
+
+    /// Queues background thumbnail decodes for the window around the active folder index.
+    pub fn queue_visible_filmstrip_thumbs(&self) -> Option<AppCommand> {
+        if !self.state.hud.filmstrip_open || self.state.folder.is_empty() {
+            return None;
+        }
+        let entries = self.state.folder.entries();
+        let center = self.state.folder.current_index().unwrap_or(0);
+        let start = center.saturating_sub(14);
+        let end = (center + 14).min(entries.len().saturating_sub(1));
+        let mut paths = Vec::new();
+        for p in &entries[start..=end] {
+            if !self.state.filmstrip_thumbs.contains_key(p) {
+                paths.push(p.clone());
+            }
+        }
+        if paths.is_empty() {
+            None
+        } else {
+            Some(AppCommand::RequestThumbnails { paths })
+        }
     }
 
     /// Updates cursor pixel position and refreshes the live Option 2 cursor probe readout

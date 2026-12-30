@@ -1,7 +1,9 @@
 //! Cross-crate command/event message contracts connecting `vitro-win32`,
 //! `vitro-decode`, `vitro-gfx`, and `vitro-app`, plus unified `AppState`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::camera::{SpringCamera, Viewport};
 use crate::config::{CullActionMode, PanMode, UiTheme, VitroConfig};
@@ -10,6 +12,14 @@ use crate::hud::{HudState, UpdateStatus};
 use crate::image::{DecodedImage, ExifSummary, ImageSourceFormat, PixelFormat};
 use crate::inspector::{HistogramData, InspectorState};
 use crate::undo::{FileAction, UndoCommand, UndoStack};
+
+/// Lightweight RGBA8 thumbnail cached for the bottom Filmstrip bar.
+#[derive(Debug, Clone)]
+pub struct FilmstripThumb {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+}
 
 /// Commands emitted by the UI / core state machine to background workers and Win32/GFX subsystems.
 #[derive(Debug, Clone)]
@@ -82,6 +92,8 @@ pub enum AppCommand {
         version: String,
         download_url: String,
     },
+    /// Request background RGBA8 thumbnails for visible filmstrip items.
+    RequestThumbnails { paths: Vec<PathBuf> },
     /// Launch Windows Print Pictures wizard for the active image file.
     PrintActiveFile,
     /// Copy the active image file as `CF_HDROP` for instant pasting/sharing into any app.
@@ -157,6 +169,11 @@ pub enum AppEvent {
     WindowResized { width: u32, height: u32, dpi: u32 },
     /// Background GitHub Releases update check or download progressed.
     UpdateStatusChanged { status: UpdateStatus, silent: bool },
+    /// Background filmstrip thumbnail finished decoding & downsampling.
+    ThumbnailReady {
+        path: PathBuf,
+        thumb: Arc<FilmstripThumb>,
+    },
 }
 
 /// Lightweight summary of the currently displayed image retained in `AppState`.
@@ -214,6 +231,8 @@ pub struct AppState {
     pub folder: FolderState,
     pub undo: UndoStack,
     pub active_image: Option<ActiveImageMeta>,
+    /// Cached small RGBA8 thumbnails keyed by file path for the toggleable bottom Filmstrip.
+    pub filmstrip_thumbs: HashMap<PathBuf, Arc<FilmstripThumb>>,
 }
 
 impl AppState {
@@ -234,6 +253,7 @@ impl AppState {
             folder: FolderState::new(),
             undo: UndoStack::default(),
             active_image: None,
+            filmstrip_thumbs: HashMap::new(),
         }
     }
 

@@ -42,6 +42,7 @@ use crate::hud_interact::{
 };
 use crate::input::action_from_win32_key;
 use crate::shortcuts::Action;
+use crate::thumb_worker::ThumbWorker;
 
 /// Runs Vitro in standard single-launch mode (or hands off `<1 ms` to a Warm Standby daemon if active).
 pub fn run_viewer(args: CliArgs) -> Result<(), String> {
@@ -127,7 +128,15 @@ pub fn run_viewer(args: CliArgs) -> Result<(), String> {
         Viewport::new(init_w.max(1) as f32, init_h.max(1) as f32),
         init_dpi,
     );
+    let (mon_w, mon_h) = window.monitor_resolution();
+    controller.state.monitor_width = mon_w;
+    controller.state.monitor_height = mon_h;
     controller.state.monitor_is_hdr = renderer.display_caps().is_hdr;
+    let init_insets = HudLayout::safe_content_insets(&controller.state);
+    controller
+        .state
+        .camera
+        .set_content_insets(init_insets, controller.state.viewport, true);
 
     if let Some(ref path) = args.image_path {
         let _ = controller.open_initial_file(path.clone());
@@ -248,7 +257,17 @@ fn hydrate_and_run_loop(
         }
         controller.state.hud.backdrop = cfg.default_alpha_backdrop;
         controller.state.hud.auto_hide_delay_sec = cfg.hud_auto_hide_sec;
+        let saved_pan_mode = cfg.pan_mode;
         controller.state.config = cfg;
+        controller
+            .state
+            .camera
+            .set_pan_mode(saved_pan_mode, controller.state.viewport);
+        let safe_insets = HudLayout::safe_content_insets(&controller.state);
+        controller
+            .state
+            .camera
+            .set_content_insets(safe_insets, controller.state.viewport, true);
     }
 
     // Hydrate Phase 1 Frosted Glass HUD & Direct2D/DirectWrite overlay
@@ -267,9 +286,10 @@ fn hydrate_and_run_loop(
     let waker = window.waker();
     let (event_tx, event_rx) = unbounded::<AppEvent>();
 
-    // Spawn dedicated background Folder & File-Op Worker
+    // Spawn dedicated background Folder & File-Op Worker + lazy Filmstrip Thumbnail Worker
     let file_worker = FileWorker::spawn(event_tx.clone(), waker)
         .map_err(|e| format!("failed to spawn file worker: {e}"))?;
+    let mut thumb_worker = ThumbWorker::spawn(event_tx.clone(), waker);
 
     // Spawn multi-threaded Decode Pool with directional ring-buffer prefetcher
     let cache_bytes = controller.state.config.cache_mb.saturating_mul(1024 * 1024);
@@ -618,15 +638,32 @@ fn hydrate_and_run_loop(
                     y,
                     ..
                 } => {
-                    if !horizontal && delta.abs() > 1e-4 {
-                        let factor = 1.18_f32.powf(delta);
-                        controller.state.camera.zoom_by_at(
-                            factor,
-                            [x, y],
-                            controller.state.viewport,
-                        );
-                        controller.last_cursor_px = [x, y];
-                        needs_redraw = true;
+                    if delta.abs() > 1e-4 {
+                        let layout = renderer.hud_layout();
+                        let over_inspector =
+                            layout.inspector_drawer.is_some_and(|r| r.contains(x, y));
+                        let over_filmstrip = layout.filmstrip_bar.is_some_and(|r| r.contains(x, y));
+
+                        if over_inspector && layout.inspector_max_scroll > 0.5 {
+                            let step = 48.0 * layout.dpi_scale;
+                            let next = (controller.state.inspector.scroll_offset - delta * step)
+                                .clamp(0.0, layout.inspector_max_scroll);
+                            controller.state.inspector.scroll_offset = next;
+                            needs_redraw = true;
+                        } else if over_filmstrip {
+                            let step = 96.0 * layout.dpi_scale;
+                            controller.state.hud.filmstrip_scroll += delta * step;
+                            needs_redraw = true;
+                        } else if !horizontal {
+                            let factor = 1.18_f32.powf(delta);
+                            controller.state.camera.zoom_by_at(
+                                factor,
+                                [x, y],
+                                controller.state.viewport,
+                            );
+                            controller.last_cursor_px = [x, y];
+                            needs_redraw = true;
+                        }
                     }
                 }
                 WindowEvent::Key {
@@ -918,6 +955,13 @@ fn hydrate_and_run_loop(
             false
         };
 
+        // Keep camera safe-area insets synced with top/bottom chrome & filmstrip
+        let safe_insets = HudLayout::safe_content_insets(&controller.state);
+        controller
+            .state
+            .camera
+            .set_content_insets(safe_insets, controller.state.viewport, false);
+
         // 6. Render frame if dirty or animating
         if window_visible && (needs_redraw || animating) {
             if let Err(e) = renderer.render_frame(&controller.state) {
@@ -926,7 +970,22 @@ fn hydrate_and_run_loop(
                     .hud
                     .show_toast(format!("Render error: {e}"), ToastKind::Error);
             } else {
-                *shared_layout.borrow_mut() = renderer.hud_layout().clone();
+                let latest_layout = renderer.hud_layout().clone();
+                if controller.state.hud.filmstrip_open && !latest_layout.filmstrip_items.is_empty()
+                {
+                    let entries = controller.state.folder.entries();
+                    let missing: Vec<PathBuf> = latest_layout
+                        .filmstrip_items
+                        .iter()
+                        .filter_map(|&(idx, _)| entries.get(idx))
+                        .filter(|p| !controller.state.filmstrip_thumbs.contains_key(*p))
+                        .cloned()
+                        .collect();
+                    if !missing.is_empty() {
+                        thumb_worker.request(missing);
+                    }
+                }
+                *shared_layout.borrow_mut() = latest_layout;
                 record_frame_us(frame_us);
             }
             needs_redraw = false;
@@ -1239,7 +1298,9 @@ fn execute_commands(
                         .show_toast("Warm Standby disabled", ToastKind::Info);
                 }
             }
-            AppCommand::SetUiTheme(_) | AppCommand::SetPanMode(_) => {}
+            AppCommand::SetUiTheme(_)
+            | AppCommand::SetPanMode(_)
+            | AppCommand::RequestThumbnails { .. } => {}
             AppCommand::OpenGitHubRepo => {
                 if let Err(e) = open_url(window.raw_handle().0, GITHUB_REPO_URL) {
                     controller

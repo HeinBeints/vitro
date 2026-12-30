@@ -5,21 +5,26 @@
 //! highlights, EV/Gamma glass sliders, live GPU RGB+Luma histogram curves,
 //! cursor pixel probes, and EXIF metadata directly onto the DXGI backbuffer.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
 use vitro_core::{
-    AppState, ChannelMode, HistogramData, PanMode, ToastKind, ToneMapMode, UiTheme, UpdateStatus,
+    AppState, ChannelMode, FilmstripThumb, HistogramData, PanMode, ToastKind, ToastMessage,
+    ToneMapMode, UiTheme, UpdateStatus, ZoomMode,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
     ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -30,6 +35,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 
 use crate::glass_hud::{HudControl, HudLayout, RectF};
@@ -54,6 +60,7 @@ pub struct D2dOverlay {
     formats: Option<CachedFormats>,
     target_bitmap: Option<ID2D1Bitmap1>,
     brush: ID2D1SolidColorBrush,
+    thumb_bitmaps: HashMap<PathBuf, ID2D1Bitmap1>,
 }
 
 impl D2dOverlay {
@@ -104,6 +111,7 @@ impl D2dOverlay {
             formats: None,
             target_bitmap: None,
             brush,
+            thumb_bitmaps: HashMap::new(),
         })
     }
 
@@ -232,15 +240,12 @@ impl D2dOverlay {
         if let Some(pill) = layout.bottom_pill {
             self.draw_bottom_pill(pill, layout.bottom_pill_opacity, state, layout, hovered);
         }
+        if let Some(fs_bar) = layout.filmstrip_bar {
+            self.draw_filmstrip(fs_bar, layout.filmstrip_opacity, state, layout, hovered);
+        }
         self.draw_edge_arrows(layout, hovered);
         if let (Some(pill), Some(toast)) = (layout.toast_pill, &state.hud.active_toast) {
-            self.draw_toast(
-                pill,
-                layout.toast_opacity,
-                toast.kind,
-                &toast.text,
-                layout.dpi_scale,
-            );
+            self.draw_toast(pill, layout.toast_opacity, toast, layout, hovered);
         }
         if let Some(drawer) = layout.inspector_drawer {
             self.draw_inspector_drawer(drawer, layout.inspector_opacity, state, layout, hovered);
@@ -396,6 +401,43 @@ impl D2dOverlay {
                     cy - 4.5 * s,
                     cx + 1.5 * s,
                     cy + 4.5 * s,
+                    stroke,
+                );
+            }
+            HudControl::FitToWindowButton => {
+                // Four crisp corner frame brackets (Fit to Window)
+                let hw = 5.0 * s;
+                let hh = 4.2 * s;
+                let arm = 2.8 * s;
+                // Top-left
+                self.draw_line(cx - hw, cy - hh, cx - hw + arm, cy - hh, stroke);
+                self.draw_line(cx - hw, cy - hh, cx - hw, cy - hh + arm, stroke);
+                // Top-right
+                self.draw_line(cx + hw, cy - hh, cx + hw - arm, cy - hh, stroke);
+                self.draw_line(cx + hw, cy - hh, cx + hw, cy - hh + arm, stroke);
+                // Bottom-left
+                self.draw_line(cx - hw, cy + hh, cx - hw + arm, cy + hh, stroke);
+                self.draw_line(cx - hw, cy + hh, cx - hw, cy + hh - arm, stroke);
+                // Bottom-right
+                self.draw_line(cx + hw, cy + hh, cx + hw - arm, cy + hh, stroke);
+                self.draw_line(cx + hw, cy + hh, cx + hw, cy + hh - arm, stroke);
+            }
+            HudControl::FilmstripToggle => {
+                // Crisp 3-frame horizontal filmstrip icon
+                let outer = RectF::new(cx - 5.8 * s, cy - 4.2 * s, 11.6 * s, 8.4 * s);
+                self.stroke_rounded(outer, 1.6 * s, color, stroke);
+                self.draw_line(
+                    cx - 2.0 * s,
+                    cy - 4.2 * s,
+                    cx - 2.0 * s,
+                    cy + 4.2 * s,
+                    stroke,
+                );
+                self.draw_line(
+                    cx + 2.0 * s,
+                    cy - 4.2 * s,
+                    cx + 2.0 * s,
+                    cy + 4.2 * s,
                     stroke,
                 );
             }
@@ -703,12 +745,38 @@ impl D2dOverlay {
             if active {
                 self.stroke_rounded(rect, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.28 * alpha), 1.0 * s);
             }
+            // Two-color miniature swatch preview (canvas + elevated chrome surface)
+            let (c1, c2) = match theme {
+                UiTheme::Discord => (
+                    rgba(0.118, 0.122, 0.133, alpha), // #1E1F22 canvas
+                    rgba(0.180, 0.190, 0.212, alpha), // #2E3036 surface
+                ),
+                UiTheme::Onyx => (
+                    rgba(0.078, 0.082, 0.094, alpha), // #141518 canvas
+                    rgba(0.025, 0.027, 0.032, alpha), // #060708 surface
+                ),
+            };
+            let sw = 10.0 * s;
+            let sw_y = rect.y + (rect.h - sw) * 0.5;
+            let sw1 = RectF::new(rect.x + 8.0 * s, sw_y, sw, sw);
+            let sw2 = RectF::new(sw1.right() - 2.5 * s, sw_y, sw, sw);
+            self.fill_rounded(sw1, 3.0 * s, c1);
+            self.stroke_rounded(sw1, 3.0 * s, rgba(1.0, 1.0, 1.0, 0.26 * alpha), 0.9 * s);
+            self.fill_rounded(sw2, 3.0 * s, c2);
+            self.stroke_rounded(sw2, 3.0 * s, rgba(1.0, 1.0, 1.0, 0.34 * alpha), 0.9 * s);
+
+            let label_x = sw2.right() + 7.0 * s;
             self.draw_text(
                 theme.label(),
                 &fmts.small,
-                rect,
+                RectF::new(
+                    label_x,
+                    rect.y,
+                    (rect.right() - label_x - 4.0 * s).max(10.0),
+                    rect.h,
+                ),
                 rgba(0.94, 0.95, 0.97, if active { 0.98 } else { 0.80 } * alpha),
-                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             );
         }
@@ -983,6 +1051,7 @@ impl D2dOverlay {
             ("WINDOW & UI", ""),
             ("UI Scale +/- / Reset", "Ctrl+Shift+ +/- / 0"),
             ("Toggle Settings", "Ctrl+,"),
+            ("Toggle Filmstrip", "H"),
             ("Keybinds Cheat Sheet", "F1  or  ?"),
             ("Always on Top", "P"),
             ("Fullscreen", "F11"),
@@ -991,6 +1060,7 @@ impl D2dOverlay {
             ("", ""),
             ("GPU INSPECTOR", ""),
             ("Toggle Inspector", "I  or  Tab"),
+            ("Copy Pixel HEX", "Shift+C"),
             ("Channels R/G/B/A/L", "R / G / B / A / L"),
             ("3×3 Seamless Tile", "T"),
             ("Mipmap Level", "[ / ]"),
@@ -1274,6 +1344,7 @@ impl D2dOverlay {
 
         let left_limit = layout
             .control_rect(HudControl::BackdropCycle)
+            .or_else(|| layout.control_rect(HudControl::FilmstripToggle))
             .or_else(|| layout.control_rect(HudControl::InspectorButton))
             .map(|r| r.x - 10.0 * s)
             .unwrap_or(pill.right() - 120.0 * s);
@@ -1304,6 +1375,25 @@ impl D2dOverlay {
             );
         }
 
+        if let Some(rect) = layout.control_rect(HudControl::FilmstripToggle) {
+            let active = state.hud.filmstrip_open;
+            let is_hover = hovered == Some(HudControl::FilmstripToggle);
+            if active || is_hover {
+                let fill = if active {
+                    rgba(1.0, 1.0, 1.0, 0.18 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.12 * alpha)
+                };
+                self.fill_rounded(rect, 5.0 * s, fill);
+            }
+            let col = if active {
+                rgba(1.0, 1.0, 1.0, 0.98 * alpha)
+            } else {
+                rgba(0.86, 0.88, 0.91, 0.88 * alpha)
+            };
+            self.draw_top_icon(HudControl::FilmstripToggle, rect, col, s);
+        }
+
         if let Some(rect) = layout.control_rect(HudControl::InspectorButton) {
             let active = state.inspector.open;
             let is_hover = hovered == Some(HudControl::InspectorButton);
@@ -1321,6 +1411,25 @@ impl D2dOverlay {
                 rgba(0.86, 0.88, 0.91, 0.88 * alpha)
             };
             self.draw_top_icon(HudControl::InspectorButton, rect, col, s);
+        }
+
+        if let Some(rect) = layout.control_rect(HudControl::FitToWindowButton) {
+            let active = state.camera.mode() == ZoomMode::Fit;
+            let is_hover = hovered == Some(HudControl::FitToWindowButton);
+            if active || is_hover {
+                let fill = if active {
+                    rgba(1.0, 1.0, 1.0, 0.18 * alpha)
+                } else {
+                    rgba(1.0, 1.0, 1.0, 0.12 * alpha)
+                };
+                self.fill_rounded(rect, 5.0 * s, fill);
+            }
+            let col = if active {
+                rgba(1.0, 1.0, 1.0, 0.98 * alpha)
+            } else {
+                rgba(0.86, 0.88, 0.91, 0.88 * alpha)
+            };
+            self.draw_top_icon(HudControl::FitToWindowButton, rect, col, s);
         }
 
         if let Some(rect) = layout.control_rect(HudControl::ZoomToggle) {
@@ -1382,28 +1491,244 @@ impl D2dOverlay {
     }
 
     // -----------------------------------------------------------------------
-    // Compact Squarish Glass Toast Notification (no colored dot)
+    // Toggleable Bottom Filmstrip Thumbnail Strip
     // -----------------------------------------------------------------------
-    fn draw_toast(&self, pill: RectF, alpha: f32, kind: ToastKind, text: &str, s: f32) {
+    fn get_or_create_thumb_bitmap(
+        &mut self,
+        path: &PathBuf,
+        thumb: &FilmstripThumb,
+    ) -> Option<ID2D1Bitmap1> {
+        if let Some(bmp) = self.thumb_bitmaps.get(path) {
+            return Some(bmp.clone());
+        }
+        if self.thumb_bitmaps.len() >= 160 {
+            self.thumb_bitmaps.clear();
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let size = D2D_SIZE_U {
+            width: thumb.width,
+            height: thumb.height,
+        };
+        let pitch = thumb.width * 4;
+        // Premultiply alpha for clean D2D compositing
+        let mut premul = thumb.rgba8.clone();
+        for px in premul.as_chunks_mut::<4>().0 {
+            let a = px[3] as u16;
+            if a < 255 {
+                px[0] = ((px[0] as u16 * a) / 255) as u8;
+                px[1] = ((px[1] as u16 * a) / 255) as u8;
+                px[2] = ((px[2] as u16 * a) / 255) as u8;
+            }
+        }
+        let bmp = unsafe {
+            self.ctx
+                .CreateBitmap(size, Some(premul.as_ptr().cast()), pitch, &props)
+                .ok()?
+        };
+        self.thumb_bitmaps.insert(path.clone(), bmp.clone());
+        Some(bmp)
+    }
+
+    fn draw_filmstrip(
+        &mut self,
+        fs_bar: RectF,
+        alpha: f32,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        if alpha <= 0.01 {
+            return;
+        }
+        let s = layout.dpi_scale;
+        let clip_r = D2D_RECT_F {
+            left: fs_bar.x + 6.0 * s,
+            top: fs_bar.y + 4.0 * s,
+            right: fs_bar.right() - 6.0 * s,
+            bottom: fs_bar.bottom() - 4.0 * s,
+        };
+        unsafe {
+            self.ctx
+                .PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+
+        let active_idx = state.folder.current_index();
+        let entries = state.folder.entries();
+        for &(idx, rect) in &layout.filmstrip_items {
+            let is_active = active_idx == Some(idx);
+            let is_hover = hovered == Some(HudControl::FilmstripItem(idx));
+
+            // Base slot card
+            self.fill_rounded(
+                rect,
+                5.0 * s,
+                rgba(1.0, 1.0, 1.0, if is_active { 0.14 } else { 0.06 } * alpha),
+            );
+
+            if let Some(path) = entries.get(idx) {
+                if let Some(thumb) = state.filmstrip_thumbs.get(path) {
+                    if let Some(bmp) = self.get_or_create_thumb_bitmap(path, thumb) {
+                        let inset = if is_active { 2.0 * s } else { 1.0 * s };
+                        let dst = D2D_RECT_F {
+                            left: rect.x + inset,
+                            top: rect.y + inset,
+                            right: rect.right() - inset,
+                            bottom: rect.bottom() - inset,
+                        };
+                        unsafe {
+                            self.ctx.DrawBitmap(
+                                &bmp,
+                                Some(&dst),
+                                if is_active || is_hover {
+                                    alpha
+                                } else {
+                                    0.80 * alpha
+                                },
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if is_active {
+                self.stroke_rounded(rect, 5.0 * s, rgba(0.98, 0.99, 1.0, 0.94 * alpha), 1.8 * s);
+            } else if is_hover {
+                self.stroke_rounded(rect, 5.0 * s, rgba(1.0, 1.0, 1.0, 0.45 * alpha), 1.2 * s);
+            }
+        }
+
+        unsafe {
+            self.ctx.PopAxisAlignedClip();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Compact Squarish Glass Toast Notification (optional circular countdown + Undo button)
+    // -----------------------------------------------------------------------
+    fn draw_toast(
+        &self,
+        pill: RectF,
+        alpha: f32,
+        toast: &ToastMessage,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
         let fmts = self.formats.as_ref().unwrap();
-        let text_col = match kind {
+        let text_col = match toast.kind {
             ToastKind::Error => rgba(1.0, 0.76, 0.78, 0.96 * alpha),
             _ => rgba(0.94, 0.95, 0.97, 0.96 * alpha),
         };
-        let text_rect = RectF::new(
-            pill.x + 8.0 * s,
-            pill.y,
-            (pill.w - 16.0 * s).max(10.0),
-            pill.h,
-        );
-        self.draw_text(
-            text,
-            &fmts.small,
-            text_rect,
-            text_col,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        );
+
+        if toast.undo_action {
+            // 1. Small circular countdown progress ring on the left
+            let progress = (toast.remaining_sec / toast.total_sec.max(0.01)).clamp(0.0, 1.0);
+            let cx = pill.x + 15.0 * s;
+            let cy = pill.y + pill.h * 0.5;
+            let r = 6.2 * s;
+            let stroke = (1.6 * s).max(1.2);
+            unsafe {
+                self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.16 * alpha));
+                self.ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: r,
+                        radiusY: r,
+                    },
+                    &self.brush,
+                    stroke,
+                    None,
+                );
+            }
+            if progress > 0.01 {
+                let segments = 24usize;
+                let max_angle = progress * std::f32::consts::TAU;
+                if let Ok(geom) = unsafe { self.factory.CreatePathGeometry() } {
+                    if let Ok(sink) = unsafe { geom.Open() } {
+                        let start_angle = -std::f32::consts::FRAC_PI_2;
+                        let p0 = D2D_POINT_2F {
+                            x: cx + start_angle.cos() * r,
+                            y: cy + start_angle.sin() * r,
+                        };
+                        unsafe {
+                            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                            for i in 1..=segments {
+                                let a = start_angle + max_angle * (i as f32 / segments as f32);
+                                sink.AddLine(D2D_POINT_2F {
+                                    x: cx + a.cos() * r,
+                                    y: cy + a.sin() * r,
+                                });
+                            }
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            let _ = sink.Close();
+                            self.brush.SetColor(&rgba(0.95, 0.96, 0.98, 0.92 * alpha));
+                            self.ctx.DrawGeometry(&geom, &self.brush, stroke, None);
+                        }
+                    }
+                }
+            }
+
+            // 2. Message text
+            let btn_rect = layout.control_rect(HudControl::ToastUndoButton);
+            let right_edge = btn_rect
+                .map(|b| b.x - 6.0 * s)
+                .unwrap_or(pill.right() - 10.0 * s);
+            let text_x = pill.x + 28.0 * s;
+            self.draw_text(
+                &toast.text,
+                &fmts.small,
+                RectF::new(text_x, pill.y, (right_edge - text_x).max(10.0), pill.h),
+                text_col,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+
+            // 3. Clickable squarish Undo button
+            if let Some(br) = btn_rect {
+                let hover = hovered == Some(HudControl::ToastUndoButton);
+                self.fill_rounded(
+                    br,
+                    5.0 * s,
+                    rgba(1.0, 1.0, 1.0, if hover { 0.22 } else { 0.12 } * alpha),
+                );
+                self.stroke_rounded(br, 5.0 * s, rgba(1.0, 1.0, 1.0, 0.24 * alpha), 1.0 * s);
+                self.draw_text(
+                    "Undo",
+                    &fmts.small,
+                    br,
+                    rgba(0.98, 0.99, 1.0, 0.98 * alpha),
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                );
+            }
+        } else {
+            let text_rect = RectF::new(
+                pill.x + 8.0 * s,
+                pill.y,
+                (pill.w - 16.0 * s).max(10.0),
+                pill.h,
+            );
+            self.draw_text(
+                &toast.text,
+                &fmts.small,
+                text_rect,
+                text_col,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1419,15 +1744,39 @@ impl D2dOverlay {
     ) {
         let s = layout.dpi_scale;
         let pad = 14.0 * s;
+        let scroll = layout.inspector_scroll_offset;
         let inner_x = drawer.x + pad;
-        let inner_w = (drawer.w - 2.0 * pad).max(40.0 * s);
+        let inner_w = (drawer.w
+            - 2.0 * pad
+            - if layout.inspector_max_scroll > 0.5 {
+                6.0 * s
+            } else {
+                0.0
+            })
+        .max(40.0 * s);
         let fmts = self.formats.as_ref().unwrap();
+
+        let clip_r = D2D_RECT_F {
+            left: drawer.x + 2.0 * s,
+            top: drawer.y + 4.0 * s,
+            right: drawer.right() - 2.0 * s,
+            bottom: drawer.bottom() - 4.0 * s,
+        };
+        unsafe {
+            self.ctx
+                .PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
 
         // Header + Reset pill
         self.draw_text(
             "GPU INSPECTOR",
             &fmts.small,
-            RectF::new(inner_x, drawer.y + pad, inner_w - 60.0 * s, 22.0 * s),
+            RectF::new(
+                inner_x,
+                drawer.y + pad - scroll,
+                inner_w - 60.0 * s,
+                22.0 * s,
+            ),
             rgba(0.62, 0.65, 0.70, 0.92 * alpha),
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1664,6 +2013,26 @@ impl D2dOverlay {
         // 7. File & EXIF Metadata Rows
         if layout.metadata_rect.h > 20.0 * s {
             self.draw_metadata_rows(layout.metadata_rect, state, alpha, s);
+        }
+
+        unsafe {
+            self.ctx.PopAxisAlignedClip();
+        }
+
+        // Subtle vertical scrollbar thumb when Inspector content exceeds drawer height
+        if layout.inspector_max_scroll > 0.5 {
+            let track_top = drawer.y + 10.0 * s;
+            let track_h = (drawer.h - 20.0 * s).max(20.0 * s);
+            let total_h = track_h + layout.inspector_max_scroll;
+            let thumb_h = ((track_h / total_h) * track_h).clamp(24.0 * s, track_h);
+            let t = (layout.inspector_scroll_offset / layout.inspector_max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track_top + (track_h - thumb_h) * t;
+            let thumb_w = 3.5 * s;
+            self.fill_rounded(
+                RectF::new(drawer.right() - 7.0 * s, thumb_y, thumb_w, thumb_h),
+                thumb_w * 0.5,
+                rgba(1.0, 1.0, 1.0, 0.28 * alpha),
+            );
         }
     }
 
@@ -1933,7 +2302,7 @@ impl D2dOverlay {
             self.draw_text(
                 &line1,
                 &fmts.mono,
-                RectF::new(tx, rect.y + 6.0 * s, tw, 16.0 * s),
+                RectF::new(tx, rect.y + 5.0 * s, tw, 15.0 * s),
                 rgba(0.96, 0.98, 1.0, 0.95 * alpha),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -1941,16 +2310,24 @@ impl D2dOverlay {
             self.draw_text(
                 &line2,
                 &fmts.mono,
-                RectF::new(tx, rect.y + 23.0 * s, tw, 15.0 * s),
-                rgba(0.76, 0.82, 0.90, 0.85 * alpha),
+                RectF::new(tx, rect.y + 21.0 * s, tw, 14.0 * s),
+                rgba(0.80, 0.83, 0.88, 0.88 * alpha),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             );
             self.draw_text(
                 &line3,
                 &fmts.mono,
-                RectF::new(tx, rect.y + 39.0 * s, tw, 15.0 * s),
-                rgba(0.62, 0.86, 0.98, 0.85 * alpha),
+                RectF::new(tx, rect.y + 36.0 * s, tw, 14.0 * s),
+                rgba(0.72, 0.75, 0.81, 0.84 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            self.draw_text(
+                "Shift+C to copy HEX",
+                &fmts.small,
+                RectF::new(tx, rect.y + 52.0 * s, tw, 14.0 * s),
+                rgba(0.58, 0.61, 0.67, 0.88 * alpha),
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             );

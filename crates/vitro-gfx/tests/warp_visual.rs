@@ -893,19 +893,45 @@ fn discord_theme_settings_and_keybinds_visual_check() {
         96,
     );
     state.folder.set_entries(
-        (0..5)
+        (0..7)
             .map(|i| PathBuf::from(format!("img_{i}.png")))
             .collect(),
         Some(3),
     );
+    for (i, p) in state.folder.entries().iter().enumerate() {
+        let mut tpx = Vec::with_capacity(96 * 64 * 4);
+        let base_r = (50 + i * 28) as u8;
+        let base_g = (190 - i * 18) as u8;
+        let base_b = (110 + i * 16) as u8;
+        for _ in 0..(96 * 64) {
+            tpx.extend_from_slice(&[base_r, base_g, base_b, 255]);
+        }
+        state.filmstrip_thumbs.insert(
+            p.clone(),
+            std::sync::Arc::new(vitro_core::FilmstripThumb {
+                width: 96,
+                height: 64,
+                rgba8: tpx,
+            }),
+        );
+    }
+    state.hud.filmstrip_open = true;
+    state.hud.filmstrip_anim = 1.0;
+    let insets = vitro_gfx::HudLayout::safe_content_insets(&state);
+    state
+        .camera
+        .set_content_insets(insets, state.viewport, true);
     state.on_image_loaded(&img, true);
     state.hud.visible = true;
     state.hud.opacity = 1.0;
     state.hud.settings_open = true;
     state.hud.settings_anim = 1.0;
-    state.hud.show_toast("Unpinned", ToastKind::Info);
+    state
+        .hud
+        .show_undo_toast("Deleted photo_02.png", ToastKind::Success);
     if let Some(t) = &mut state.hud.active_toast {
         t.opacity = 1.0;
+        t.remaining_sec = 3.4;
     }
 
     renderer.upload_image(&img).expect("upload");
@@ -915,6 +941,10 @@ fn discord_theme_settings_and_keybinds_visual_check() {
 
     let layout = renderer.hud_layout();
     assert!(layout.settings_popover.is_some());
+    assert!(layout.filmstrip_bar.is_some());
+    assert!(layout.control_rect(HudControl::FitToWindowButton).is_some());
+    assert!(layout.control_rect(HudControl::FilmstripToggle).is_some());
+    assert!(layout.control_rect(HudControl::ToastUndoButton).is_some());
     assert!(layout.left_arrow.is_some());
     assert!(layout.toast_pill.is_some());
 

@@ -110,6 +110,9 @@ pub struct SpringCamera {
 
     mode: ZoomMode,
     pan_mode: PanMode,
+    /// Chrome safe-area insets `[top, bottom, left, right]` in physical pixels
+    /// so Fit-to-Window never renders images behind top/bottom bars or filmstrip.
+    content_insets: [f32; 4],
 }
 
 impl Default for SpringCamera {
@@ -147,7 +150,38 @@ impl SpringCamera {
             omega: Self::DEFAULT_OMEGA,
             mode: ZoomMode::Fit,
             pan_mode: PanMode::Fluid,
+            content_insets: [0.0; 4],
         }
+    }
+
+    /// Updates safe-area chrome insets `[top, bottom, left, right]` in physical pixels.
+    /// If currently in `ZoomMode::Fit`, smoothly re-fits to the new safe area.
+    pub fn set_content_insets(&mut self, insets: [f32; 4], viewport: Viewport, snap: bool) {
+        let changed = (0..4).any(|i| (self.content_insets[i] - insets[i]).abs() > 0.5);
+        if !changed {
+            return;
+        }
+        self.content_insets = insets;
+        if self.mode == ZoomMode::Fit {
+            self.fit_to_viewport(viewport, snap);
+        } else {
+            self.clamp_target_pan(viewport);
+        }
+    }
+
+    #[inline]
+    pub fn content_insets(&self) -> [f32; 4] {
+        self.content_insets
+    }
+
+    #[inline]
+    fn safe_size_and_offset(&self, viewport: Viewport) -> (f32, f32, f32, f32) {
+        let [top, bottom, left, right] = self.content_insets;
+        let safe_w = (viewport.width - left - right).max(1.0);
+        let safe_h = (viewport.height - top - bottom).max(1.0);
+        let off_x = (left - right) * 0.5;
+        let off_y = (top - bottom) * 0.5;
+        (safe_w, safe_h, off_x, off_y)
     }
 
     #[inline]
@@ -211,30 +245,32 @@ impl SpringCamera {
         self.mode
     }
 
-    /// Computes the exact fit zoom scale for the given viewport.
-    /// Small images fit at 1:1 (`<= 1.0`) unless larger than viewport.
+    /// Computes the exact fit zoom scale for the visible safe area of the viewport.
+    /// Small images fit at 1:1 (`<= 1.0`) unless larger than the safe area.
     pub fn compute_fit_zoom(&self, viewport: Viewport) -> f32 {
         if !viewport.is_valid() {
             return 1.0;
         }
-        let sx = viewport.width / self.image_width;
-        let sy = viewport.height / self.image_height;
+        let (safe_w, safe_h, _, _) = self.safe_size_and_offset(viewport);
+        let sx = safe_w / self.image_width;
+        let sy = safe_h / self.image_height;
         sx.min(sy).min(1.0).clamp(self.min_zoom, self.max_zoom)
     }
 
-    /// Fits the image centered in the viewport.
+    /// Fits the image centered in the visible safe area of the viewport (never behind chrome bars).
     pub fn fit_to_viewport(&mut self, viewport: Viewport, snap: bool) {
         let fit = self.compute_fit_zoom(viewport);
+        let (_, _, off_x, off_y) = self.safe_size_and_offset(viewport);
         self.target_log_zoom = fit.ln();
-        self.target_pan_x = 0.0;
-        self.target_pan_y = 0.0;
+        self.target_pan_x = off_x;
+        self.target_pan_y = off_y;
         self.mode = ZoomMode::Fit;
 
         if snap || self.pan_mode == PanMode::Stiff {
             self.log_zoom = self.target_log_zoom;
             self.log_zoom_vel = 0.0;
-            self.pan_x = 0.0;
-            self.pan_y = 0.0;
+            self.pan_x = off_x;
+            self.pan_y = off_y;
             self.pan_vel_x = 0.0;
             self.pan_vel_y = 0.0;
         }
@@ -321,18 +357,19 @@ impl SpringCamera {
 
     /// Updates drag offset by `(dx, dy)` screen pixels over `dt_sec`.
     pub fn drag_by(&mut self, dx: f32, dy: f32, dt_sec: f32, viewport: Viewport) {
+        let (_, _, off_x, off_y) = self.safe_size_and_offset(viewport);
         let (max_x, max_y) = self.pan_bounds(self.zoom(), viewport);
         if self.pan_mode == PanMode::Stiff {
             // Windows Photos-style: linear 1:1 tracking, impossible moves are strictly blocked.
             if max_x <= 0.5 && max_y <= 0.5 {
-                self.pan_x = 0.0;
-                self.pan_y = 0.0;
-                self.target_pan_x = 0.0;
-                self.target_pan_y = 0.0;
+                self.pan_x = off_x;
+                self.pan_y = off_y;
+                self.target_pan_x = off_x;
+                self.target_pan_y = off_y;
                 return;
             }
-            self.pan_x = (self.pan_x + dx).clamp(-max_x, max_x);
-            self.pan_y = (self.pan_y + dy).clamp(-max_y, max_y);
+            self.pan_x = (self.pan_x + dx).clamp(off_x - max_x, off_x + max_x);
+            self.pan_y = (self.pan_y + dy).clamp(off_y - max_y, off_y + max_y);
             self.target_pan_x = self.pan_x;
             self.target_pan_y = self.pan_y;
             self.drag_vel_x = 0.0;
@@ -363,8 +400,12 @@ impl SpringCamera {
         } else {
             80.0
         };
-        self.pan_x = self.pan_x.clamp(-max_x - slack, max_x + slack);
-        self.pan_y = self.pan_y.clamp(-max_y - slack, max_y + slack);
+        self.pan_x = self
+            .pan_x
+            .clamp(off_x - max_x - slack, off_x + max_x + slack);
+        self.pan_y = self
+            .pan_y
+            .clamp(off_y - max_y - slack, off_y + max_y + slack);
         self.target_pan_x = self.pan_x;
         self.target_pan_y = self.pan_y;
     }
@@ -413,33 +454,35 @@ impl SpringCamera {
         }
     }
 
-    /// Maximum allowed absolute `(pan_x, pan_y)` for a given zoom & viewport.
-    /// - `Fluid` / `Stiff`: centers the image (`0.0`) when smaller than the viewport along an axis.
+    /// Maximum allowed pan distance `(max_x, max_y)` around the safe-area center.
+    /// - `Fluid` / `Stiff`: centers the image (`0.0`) when smaller than the safe area along an axis.
     /// - `Free`: allows panning freely even when zoomed out, keeping at least a visible margin on screen.
     pub fn pan_bounds(&self, zoom: f32, viewport: Viewport) -> (f32, f32) {
         if !viewport.is_valid() {
             return (0.0, 0.0);
         }
+        let (safe_w, safe_h, _, _) = self.safe_size_and_offset(viewport);
         let img_w = self.image_width * zoom;
         let img_h = self.image_height * zoom;
         if self.pan_mode == PanMode::Free {
-            // Keep at least min(img * 0.25, 96px) of the image inside the viewport so it's never lost.
+            // Keep at least min(img * 0.25, 96px) of the image inside the safe area so it's never lost.
             let keep_x = (img_w * 0.25).min(96.0);
             let keep_y = (img_h * 0.25).min(96.0);
-            let max_x = ((viewport.width + img_w) * 0.5 - keep_x).max(0.0);
-            let max_y = ((viewport.height + img_h) * 0.5 - keep_y).max(0.0);
+            let max_x = ((safe_w + img_w) * 0.5 - keep_x).max(0.0);
+            let max_y = ((safe_h + img_h) * 0.5 - keep_y).max(0.0);
             return (max_x, max_y);
         }
-        let max_x = ((img_w - viewport.width) * 0.5).max(0.0);
-        let max_y = ((img_h - viewport.height) * 0.5).max(0.0);
+        let max_x = ((img_w - safe_w) * 0.5).max(0.0);
+        let max_y = ((img_h - safe_h) * 0.5).max(0.0);
         (max_x, max_y)
     }
 
-    /// Clamps target pan within valid viewport bounds for `target_zoom()`.
+    /// Clamps target pan within valid safe-area bounds for `target_zoom()`.
     pub fn clamp_target_pan(&mut self, viewport: Viewport) {
+        let (_, _, off_x, off_y) = self.safe_size_and_offset(viewport);
         let (max_x, max_y) = self.pan_bounds(self.target_zoom(), viewport);
-        self.target_pan_x = self.target_pan_x.clamp(-max_x, max_x);
-        self.target_pan_y = self.target_pan_y.clamp(-max_y, max_y);
+        self.target_pan_x = self.target_pan_x.clamp(off_x - max_x, off_x + max_x);
+        self.target_pan_y = self.target_pan_y.clamp(off_y - max_y, off_y + max_y);
     }
 
     /// Advances the critically-damped springs by `dt_sec`.

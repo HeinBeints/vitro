@@ -59,10 +59,13 @@ pub struct ToastMessage {
     pub total_sec: f32,
     /// Smooth fade-in/fade-out opacity (`0.0..=1.0`).
     pub opacity: f32,
+    /// When `true`, renders a circular countdown ring and a clickable `Undo` button inside the toast.
+    pub undo_action: bool,
 }
 
 impl ToastMessage {
     pub const DEFAULT_DURATION_SEC: f32 = 1.8;
+    pub const UNDO_DURATION_SEC: f32 = 5.0;
 
     pub fn new(text: impl Into<String>, kind: ToastKind, duration_sec: f32) -> Self {
         let total = duration_sec.max(0.25);
@@ -72,7 +75,14 @@ impl ToastMessage {
             remaining_sec: total,
             total_sec: total,
             opacity: 0.0,
+            undo_action: false,
         }
+    }
+
+    pub fn with_undo(text: impl Into<String>, kind: ToastKind) -> Self {
+        let mut msg = Self::new(text, kind, Self::UNDO_DURATION_SEC);
+        msg.undo_action = true;
+        msg
     }
 
     /// Advances toast lifetime and returns `true` while still visible.
@@ -134,6 +144,12 @@ pub struct HudState {
     pub keybinds_open: bool,
     /// Smooth Chrome-style popup animation progress for Keybinds modal (`0.0` .. `1.0`).
     pub keybinds_anim: f32,
+    /// Whether the bottom Filmstrip thumbnail bar is currently open.
+    pub filmstrip_open: bool,
+    /// Smooth slide/fade animation progress for Filmstrip (`0.0` .. `1.0`).
+    pub filmstrip_anim: f32,
+    /// Horizontal manual scroll offset inside the Filmstrip bar (in physical pixels).
+    pub filmstrip_scroll: f32,
     /// Live GitHub Releases update checker status.
     pub update_status: UpdateStatus,
     /// Whether the right-click context menu is currently open.
@@ -175,6 +191,9 @@ impl HudState {
             ui_scale_preview: None,
             keybinds_open: false,
             keybinds_anim: 0.0,
+            filmstrip_open: false,
+            filmstrip_anim: 0.0,
+            filmstrip_scroll: 0.0,
             update_status: UpdateStatus::Idle,
             context_menu_open: false,
             context_menu_pos: [0.0, 0.0],
@@ -200,6 +219,11 @@ impl HudState {
             kind,
             ToastMessage::DEFAULT_DURATION_SEC,
         ));
+    }
+
+    /// Displays an extended toast with a circular countdown ring and clickable `Undo` button.
+    pub fn show_undo_toast(&mut self, text: impl Into<String>, kind: ToastKind) {
+        self.active_toast = Some(ToastMessage::with_undo(text, kind));
     }
 
     /// Cycles the alpha backdrop and displays a confirmation toast.
@@ -266,6 +290,18 @@ impl HudState {
             animating = true;
         } else {
             self.keybinds_anim = target_kb;
+        }
+
+        // Smooth slide/fade animation for Bottom Filmstrip.
+        let target_fs = if self.filmstrip_open { 1.0 } else { 0.0 };
+        let fs_diff = target_fs - self.filmstrip_anim;
+        if fs_diff.abs() > 0.005 {
+            let rate = if self.filmstrip_open { 22.0 } else { 26.0 };
+            self.filmstrip_anim =
+                (self.filmstrip_anim + fs_diff * (1.0 - (-rate * dt).exp())).clamp(0.0, 1.0);
+            animating = true;
+        } else {
+            self.filmstrip_anim = target_fs;
         }
 
         // Smooth Chrome-style popup animation for Right-Click Context Menu.

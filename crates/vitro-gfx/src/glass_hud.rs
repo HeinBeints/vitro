@@ -134,9 +134,18 @@ pub enum HudControl {
     PrevImage,
     NextImage,
     ZoomToggle,
+    FitToWindowButton,
+    FilmstripToggle,
     BackdropCycle,
     ChannelCycle,
     RegisterDefault,
+
+    // Toggleable Bottom Filmstrip Thumbnail Bar
+    FilmstripBackground,
+    FilmstripItem(usize),
+
+    // Actionable Toast Undo Button
+    ToastUndoButton,
 
     // Right-Side Frosted Glass Option 2 Inspector Drawer
     InspectorDrawerBackground,
@@ -195,6 +204,10 @@ pub struct HudLayout {
     /// Very narrow full-width frosted bottom status bar (always visible unless fullscreen).
     pub bottom_pill: Option<RectF>,
     pub bottom_pill_opacity: f32,
+    /// Toggleable bottom Filmstrip thumbnail strip above the bottom status bar.
+    pub filmstrip_bar: Option<RectF>,
+    pub filmstrip_opacity: f32,
+    pub filmstrip_items: Vec<(usize, RectF)>,
     /// Left & right hover edge arrows on the canvas (when folder has > 1 image and pointer active).
     pub left_arrow: Option<RectF>,
     pub right_arrow: Option<RectF>,
@@ -203,6 +216,8 @@ pub struct HudLayout {
     pub toast_opacity: f32,
     pub inspector_drawer: Option<RectF>,
     pub inspector_opacity: f32,
+    pub inspector_scroll_offset: f32,
+    pub inspector_max_scroll: f32,
 
     // Inspector sub-regions for Direct2D rendering
     pub histogram_rect: RectF,
@@ -216,6 +231,41 @@ pub struct HudLayout {
 }
 
 impl HudLayout {
+    /// Computes the safe-area chrome insets `[top, bottom, left, right]` in physical pixels
+    /// so `SpringCamera::fit_to_viewport` frames images cleanly between bars without overlap.
+    pub fn safe_content_insets(state: &AppState) -> [f32; 4] {
+        let base_dpi = (state.dpi.max(96) as f32) / 96.0;
+        let vp_h = state.viewport.height.max(1.0);
+        let mon_w = state.monitor_width.max(640) as f32;
+        let mon_h = state.monitor_height.max(480) as f32;
+        let res_boost = if base_dpi < 1.25 {
+            (mon_w / 1920.0).max(mon_h / 1080.0).clamp(1.0, 1.35)
+        } else {
+            1.0
+        };
+        let user_scale = state.config.ui_scale.clamp(0.75, 1.75);
+        let s = (base_dpi * res_boost * user_scale).clamp(0.75, 2.6);
+
+        let show_bars = !state.hud.fullscreen;
+        let top_bar_h = if show_bars && vp_h >= 100.0 * s {
+            34.0 * s
+        } else {
+            0.0
+        };
+        let bottom_bar_h = if show_bars && vp_h >= 120.0 * s {
+            28.0 * s
+        } else {
+            0.0
+        };
+        let filmstrip_h = if state.hud.filmstrip_open && !state.hud.fullscreen && vp_h >= 240.0 * s
+        {
+            78.0 * s
+        } else {
+            0.0
+        };
+        [top_bar_h, bottom_bar_h + filmstrip_h, 0.0, 0.0]
+    }
+
     /// Computes crisp DPI- + resolution- + user-scale-aware physical pixel rects for all v0.2 glass chrome.
     pub fn compute(state: &AppState) -> Self {
         let base_dpi = (state.dpi.max(96) as f32) / 96.0;
@@ -266,19 +316,34 @@ impl HudLayout {
             layout.inspector_drawer = Some(drawer);
             layout.inspector_opacity = (drawer_slide * 1.4).clamp(0.0, 1.0);
 
-            // Populate inspector controls from top to bottom inside the drawer
+            // Compute total scrollable content height (~592 * s) so compact windows scroll smoothly
             let pad = 14.0 * s;
+            let total_content_h = 592.0 * s;
+            let visible_h = (drawer.h - 2.0 * pad).max(40.0 * s);
+            let max_scroll = (total_content_h - visible_h).max(0.0);
+            let scroll = state.inspector.scroll_offset.clamp(0.0, max_scroll);
+            layout.inspector_scroll_offset = scroll;
+            layout.inspector_max_scroll = max_scroll;
+
             let inner_x = drawer.x + pad;
-            let inner_w = (drawer.w - 2.0 * pad).max(40.0 * s);
-            let mut y = drawer.y + pad;
+            let inner_w =
+                (drawer.w - 2.0 * pad - if max_scroll > 0.5 { 6.0 * s } else { 0.0 }).max(40.0 * s);
+            let mut y = drawer.y + pad - scroll;
+
+            let push_visible = |controls: &mut Vec<HudRegion>, control: HudControl, rect: RectF| {
+                if rect.bottom() > drawer.y + 4.0 * s && rect.y < drawer.bottom() - 4.0 * s {
+                    controls.push(HudRegion { control, rect });
+                }
+            };
 
             // Header row + Reset button
             let reset_w = 52.0 * s;
             let reset_h = 22.0 * s;
-            layout.controls.push(HudRegion {
-                control: HudControl::ResetInspector,
-                rect: RectF::new(inner_x + inner_w - reset_w, y, reset_w, reset_h),
-            });
+            push_visible(
+                &mut layout.controls,
+                HudControl::ResetInspector,
+                RectF::new(inner_x + inner_w - reset_w, y, reset_w, reset_h),
+            );
             y += 30.0 * s;
 
             // Live GPU Histogram card
@@ -300,10 +365,11 @@ impl HudLayout {
             let pill_w = (inner_w - gap * (ch_modes.len() as f32 - 1.0)) / ch_modes.len() as f32;
             let pill_h = 24.0 * s;
             for (i, &mode) in ch_modes.iter().enumerate() {
-                layout.controls.push(HudRegion {
-                    control: HudControl::ChannelPill(mode),
-                    rect: RectF::new(inner_x + (pill_w + gap) * i as f32, y, pill_w, pill_h),
-                });
+                push_visible(
+                    &mut layout.controls,
+                    HudControl::ChannelPill(mode),
+                    RectF::new(inner_x + (pill_w + gap) * i as f32, y, pill_w, pill_h),
+                );
             }
             y += pill_h + 14.0 * s;
 
@@ -312,20 +378,14 @@ impl HudLayout {
             let slider_h = 20.0 * s;
             let ev_rect = RectF::new(inner_x, y, inner_w, slider_h);
             layout.ev_slider_track = ev_rect;
-            layout.controls.push(HudRegion {
-                control: HudControl::EvSlider,
-                rect: ev_rect,
-            });
+            push_visible(&mut layout.controls, HudControl::EvSlider, ev_rect);
             y += slider_h + 8.0 * s;
 
             // Gamma Slider (0.2 .. 3.0)
             y += 18.0 * s;
             let gamma_rect = RectF::new(inner_x, y, inner_w, slider_h);
             layout.gamma_slider_track = gamma_rect;
-            layout.controls.push(HudRegion {
-                control: HudControl::GammaSlider,
-                rect: gamma_rect,
-            });
+            push_visible(&mut layout.controls, HudControl::GammaSlider, gamma_rect);
             y += slider_h + 10.0 * s;
 
             // Tone Map Pills (Pass, Clip, Reinhard, ACES)
@@ -337,10 +397,11 @@ impl HudLayout {
             ];
             let tm_w = (inner_w - gap * (tm_modes.len() as f32 - 1.0)) / tm_modes.len() as f32;
             for (i, &tm) in tm_modes.iter().enumerate() {
-                layout.controls.push(HudRegion {
-                    control: HudControl::ToneMapPill(tm),
-                    rect: RectF::new(inner_x + (tm_w + gap) * i as f32, y, tm_w, pill_h),
-                });
+                push_visible(
+                    &mut layout.controls,
+                    HudControl::ToneMapPill(tm),
+                    RectF::new(inner_x + (tm_w + gap) * i as f32, y, tm_w, pill_h),
+                );
             }
             y += pill_h + 14.0 * s;
 
@@ -348,34 +409,38 @@ impl HudLayout {
             y += 16.0 * s;
             let btn_h = 26.0 * s;
             let step_w = 26.0 * s;
-            layout.controls.push(HudRegion {
-                control: HudControl::MipPrev,
-                rect: RectF::new(inner_x, y, step_w, btn_h),
-            });
-            layout.controls.push(HudRegion {
-                control: HudControl::MipNext,
-                rect: RectF::new(inner_x + inner_w - step_w, y, step_w, btn_h),
-            });
+            push_visible(
+                &mut layout.controls,
+                HudControl::MipPrev,
+                RectF::new(inner_x, y, step_w, btn_h),
+            );
+            push_visible(
+                &mut layout.controls,
+                HudControl::MipNext,
+                RectF::new(inner_x + inner_w - step_w, y, step_w, btn_h),
+            );
             y += btn_h + 8.0 * s;
 
             let half_w = (inner_w - gap) * 0.5;
-            layout.controls.push(HudRegion {
-                control: HudControl::TilingToggle,
-                rect: RectF::new(inner_x, y, half_w, btn_h),
-            });
-            layout.controls.push(HudRegion {
-                control: HudControl::PixelGridToggle,
-                rect: RectF::new(inner_x + half_w + gap, y, half_w, btn_h),
-            });
+            push_visible(
+                &mut layout.controls,
+                HudControl::TilingToggle,
+                RectF::new(inner_x, y, half_w, btn_h),
+            );
+            push_visible(
+                &mut layout.controls,
+                HudControl::PixelGridToggle,
+                RectF::new(inner_x + half_w + gap, y, half_w, btn_h),
+            );
             y += btn_h + 14.0 * s;
 
-            // Live Cursor Pixel Probe card
-            let probe_h = 62.0 * s;
+            // Live Cursor Pixel Probe card (tall enough for Shift+C hint)
+            let probe_h = 74.0 * s;
             layout.probe_card_rect = RectF::new(inner_x, y, inner_w, probe_h);
             y += probe_h + 10.0 * s;
 
-            // File & EXIF Metadata area (remaining height inside drawer)
-            let meta_h = (drawer.bottom() - pad - y).max(0.0);
+            // File & EXIF Metadata area
+            let meta_h = (150.0 * s).max(drawer.bottom() - pad - y);
             layout.metadata_rect = RectF::new(inner_x, y, inner_w, meta_h);
 
             (drawer_w + margin) * drawer_slide
@@ -588,13 +653,13 @@ impl HudLayout {
             layout.bottom_pill_opacity = 1.0;
             bottom_bar_top = bar.y;
 
-            // Right side controls inside bottom bar: [Backdrop] [Inspector] [Zoom / Fit]
+            // Right side controls inside bottom bar: [Backdrop] [Filmstrip] [Inspector] [Fit] [Zoom %]
             let btn_h = 20.0 * s;
             let btn_y = bar.y + (bar.h - btn_h) * 0.5;
-            let gap = 6.0 * s;
+            let gap = 5.0 * s;
             let mut rx = bar.right() - 10.0 * s;
 
-            let zoom_w = 56.0 * s;
+            let zoom_w = 54.0 * s;
             rx -= zoom_w;
             layout.controls.push(HudRegion {
                 control: HudControl::ZoomToggle,
@@ -602,11 +667,27 @@ impl HudLayout {
             });
             rx -= gap;
 
-            let insp_w = 28.0 * s;
+            let fit_w = 26.0 * s;
+            rx -= fit_w;
+            layout.controls.push(HudRegion {
+                control: HudControl::FitToWindowButton,
+                rect: RectF::new(rx, btn_y, fit_w, btn_h),
+            });
+            rx -= gap;
+
+            let insp_w = 26.0 * s;
             rx -= insp_w;
             layout.controls.push(HudRegion {
                 control: HudControl::InspectorButton,
                 rect: RectF::new(rx, btn_y, insp_w, btn_h),
+            });
+            rx -= gap;
+
+            let fs_w = 26.0 * s;
+            rx -= fs_w;
+            layout.controls.push(HudRegion {
+                control: HudControl::FilmstripToggle,
+                rect: RectF::new(rx, btn_y, fs_w, btn_h),
             });
             rx -= gap;
 
@@ -617,6 +698,64 @@ impl HudLayout {
                     control: HudControl::BackdropCycle,
                     rect: RectF::new(rx, btn_y, bg_w, btn_h),
                 });
+            }
+        }
+
+        // 4b. Toggleable Bottom Filmstrip Thumbnail Strip (above bottom status bar)
+        let fs_anim = state.hud.filmstrip_anim.clamp(0.0, 1.0);
+        if fs_anim > 0.01 && !state.hud.fullscreen && vp_h >= 220.0 * s && !state.folder.is_empty()
+        {
+            let ease = 1.0 - (1.0 - fs_anim).powi(3);
+            let fs_h = 70.0 * s;
+            let slide_y = (1.0 - ease) * (16.0 * s);
+            let fs_w = (usable_w - 2.0 * margin).max(160.0 * s);
+            let fs_x = margin;
+            let fs_y = bottom_bar_top - 8.0 * s - fs_h + slide_y;
+            let fs_bar = RectF::new(fs_x, fs_y, fs_w, fs_h);
+            layout.filmstrip_bar = Some(fs_bar);
+            layout.filmstrip_opacity = ease;
+            bottom_bar_top = fs_bar.y;
+
+            let count = state.folder.len();
+            let active_idx = state.folder.current_index().unwrap_or(0);
+            let thumb_w = 78.0 * s;
+            let thumb_h = 52.0 * s;
+            let gap = 7.0 * s;
+            let step = thumb_w + gap;
+            let total_w = (count as f32) * step - gap;
+            let inner_pad = 10.0 * s;
+            let inner_w = (fs_bar.w - 2.0 * inner_pad).max(thumb_w);
+            let thumb_y = fs_bar.y + (fs_bar.h - thumb_h) * 0.5;
+
+            let start_x = if total_w <= inner_w {
+                fs_bar.x + (fs_bar.w - total_w) * 0.5
+            } else {
+                let desired_center = fs_bar.x + fs_bar.w * 0.5;
+                let active_center_rel = (active_idx as f32) * step + thumb_w * 0.5;
+                let min_start = fs_bar.right() - inner_pad - total_w;
+                let max_start = fs_bar.x + inner_pad;
+                (desired_center - active_center_rel + state.hud.filmstrip_scroll)
+                    .clamp(min_start, max_start)
+            };
+
+            let vis_left = fs_bar.x + inner_pad - step;
+            let vis_right = fs_bar.right() - inner_pad + step;
+            for idx in 0..count {
+                let x = start_x + (idx as f32) * step;
+                if x + thumb_w < vis_left {
+                    continue;
+                }
+                if x > vis_right {
+                    break;
+                }
+                let r = RectF::new(x, thumb_y, thumb_w, thumb_h);
+                layout.filmstrip_items.push((idx, r));
+                if state.hud.filmstrip_open {
+                    layout.controls.push(HudRegion {
+                        control: HudControl::FilmstripItem(idx),
+                        rect: r,
+                    });
+                }
             }
         }
 
@@ -775,18 +914,39 @@ impl HudLayout {
             }
         }
 
-        // 7. Compact Squarish Glass Toast Notification Badge (no colored dot)
+        // 7. Compact Squarish Glass Toast Notification Badge (optional countdown ring + Undo button)
         if let Some(toast) = &state.hud.active_toast {
             if toast.opacity > 0.01 {
-                let toast_h = 28.0 * s;
-                let est_w = ((toast.text.chars().count() as f32) * 6.0 * s + 24.0 * s)
+                let toast_h = if toast.undo_action {
+                    32.0 * s
+                } else {
+                    28.0 * s
+                };
+                let extra_w = if toast.undo_action {
+                    84.0 * s
+                } else {
+                    24.0 * s
+                };
+                let est_w = ((toast.text.chars().count() as f32) * 6.0 * s + extra_w)
                     .clamp(78.0 * s, (usable_w - 2.0 * margin).max(78.0 * s));
                 let slide_y = (1.0 - toast.opacity) * 6.0 * s;
                 let toast_x = ((usable_w - est_w) * 0.5).max(margin);
                 let toast_y =
                     (bottom_bar_top - 10.0 * s - toast_h + slide_y).max(top_bar_h + margin);
-                layout.toast_pill = Some(RectF::new(toast_x, toast_y, est_w, toast_h));
+                let toast_rect = RectF::new(toast_x, toast_y, est_w, toast_h);
+                layout.toast_pill = Some(toast_rect);
                 layout.toast_opacity = toast.opacity.clamp(0.0, 1.0);
+
+                if toast.undo_action {
+                    let btn_w = 48.0 * s;
+                    let btn_h = 22.0 * s;
+                    let btn_x = toast_rect.right() - btn_w - 6.0 * s;
+                    let btn_y = toast_rect.y + (toast_rect.h - btn_h) * 0.5;
+                    layout.controls.push(HudRegion {
+                        control: HudControl::ToastUndoButton,
+                        rect: RectF::new(btn_x, btn_y, btn_w, btn_h),
+                    });
+                }
             }
         }
 
@@ -839,6 +999,14 @@ impl HudLayout {
                 rect: r,
             });
         }
+        if let Some(r) = layout.filmstrip_bar {
+            if state.hud.filmstrip_open {
+                layout.controls.push(HudRegion {
+                    control: HudControl::FilmstripBackground,
+                    rect: r,
+                });
+            }
+        }
 
         layout
     }
@@ -866,6 +1034,8 @@ impl HudLayout {
             || self.keybinds_modal.is_some_and(|r| r.contains(x, y))
             || self.context_menu.is_some_and(|r| r.contains(x, y))
             || self.bottom_pill.is_some_and(|r| r.contains(x, y))
+            || self.filmstrip_bar.is_some_and(|r| r.contains(x, y))
+            || self.toast_pill.is_some_and(|r| r.contains(x, y))
             || self.left_arrow.is_some_and(|r| r.contains(x, y))
             || self.right_arrow.is_some_and(|r| r.contains(x, y))
             || self.inspector_drawer.is_some_and(|r| r.contains(x, y))
@@ -880,6 +1050,7 @@ impl HudLayout {
             || self.keybinds_modal.is_some()
             || self.context_menu.is_some()
             || self.bottom_pill.is_some()
+            || self.filmstrip_bar.is_some()
             || self.left_arrow.is_some()
             || self.right_arrow.is_some()
             || self.toast_pill.is_some()
@@ -1308,6 +1479,17 @@ impl GlassHudPass {
                 16.0 * s,
                 0.20,
                 -2.0,
+            )?;
+        }
+        if let Some(rect) = layout.filmstrip_bar {
+            draw_panel(
+                rect,
+                r_pill,
+                popover_tint,
+                layout.filmstrip_opacity,
+                16.0 * s,
+                0.36,
+                4.0,
             )?;
         }
         if let Some(rect) = layout.left_arrow {

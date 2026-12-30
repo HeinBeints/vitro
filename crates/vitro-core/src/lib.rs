@@ -23,5 +23,5 @@ pub use image::{
     TransferFunction, SUPPORTED_EXTENSIONS,
 };
 pub use inspector::{ChannelMode, HistogramData, InspectorState, PixelSample, ToneMapMode};
-pub use messages::{ActiveImageMeta, AppCommand, AppEvent, AppState};
+pub use messages::{ActiveImageMeta, AppCommand, AppEvent, AppState, FilmstripThumb};
 pub use undo::{FileAction, UndoCommand, UndoStack};

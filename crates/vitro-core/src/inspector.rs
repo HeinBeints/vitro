@@ -200,6 +200,8 @@ pub struct InspectorState {
     pub cursor_probe: Option<PixelSample>,
     /// Most recent 256-bin GPU histogram result.
     pub histogram: Option<HistogramData>,
+    /// Vertical scroll offset inside the Inspector drawer when window height is compact.
+    pub scroll_offset: f32,
 }
 
 impl Default for InspectorState {
@@ -234,6 +236,7 @@ impl InspectorState {
             force_pixel_grid: None,
             cursor_probe: None,
             histogram: None,
+            scroll_offset: 0.0,
         }
     }
 

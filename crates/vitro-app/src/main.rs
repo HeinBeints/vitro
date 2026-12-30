@@ -16,6 +16,7 @@ mod hud_interact;
 mod input;
 mod runtime;
 mod shortcuts;
+mod thumb_worker;
 
 use cli::CliArgs;
 use vitro_trace::{mark_phase, StartupPhase};

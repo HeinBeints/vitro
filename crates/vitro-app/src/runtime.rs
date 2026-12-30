@@ -398,6 +398,7 @@ fn hydrate_and_run_loop(
     let mut win_events = Vec::with_capacity(32);
     let mut dragging_canvas = false;
     let mut active_slider: Option<ActiveSlider> = None;
+    let mut last_hovered: Option<vitro_gfx::HudControl> = None;
     let mut last_drag_pos = [0.0f32; 2];
     let mut needs_redraw = !is_daemon;
     let mut window_visible = !is_daemon;
@@ -432,8 +433,8 @@ fn hydrate_and_run_loop(
             let mut cmds = Vec::new();
             match win_ev {
                 WindowEvent::CloseRequested => {
+                    window.hide();
                     if is_daemon {
-                        window.hide();
                         window_visible = false;
                         dragging_canvas = false;
                         active_slider = None;
@@ -482,6 +483,7 @@ fn hydrate_and_run_loop(
                     }));
                 }
                 WindowEvent::MouseMove { x, y, .. } => {
+                    window.set_cursor_hidden(false);
                     if let Some(slider) = active_slider {
                         let track = match slider {
                             ActiveSlider::Ev => renderer.hud_layout().ev_slider_track,
@@ -507,6 +509,10 @@ fn hydrate_and_run_loop(
                     } else {
                         let hit = renderer.hit_test_hud(x, y);
                         let hovered = hit.map(|h| h.control);
+                        if hovered != last_hovered {
+                            last_hovered = hovered;
+                            controller.state.hud.hover_dwell_sec = 0.0;
+                        }
                         renderer.set_hovered_control(hovered);
                         controller.state.hud.pointer_over_hud = hovered.is_some();
                         window.set_cursor(cursor_for_hud_control(hovered, false));
@@ -515,6 +521,8 @@ fn hydrate_and_run_loop(
                     }
                 }
                 WindowEvent::MouseLeave => {
+                    last_hovered = None;
+                    controller.state.hud.hover_dwell_sec = 0.0;
                     renderer.set_hovered_control(None);
                     controller.state.hud.pointer_over_hud = false;
                     controller.state.inspector.cursor_probe = None;
@@ -552,8 +560,8 @@ fn hydrate_and_run_loop(
                                     HudWindowEffect::Minimize => window.minimize(),
                                     HudWindowEffect::ToggleMaximize => window.toggle_maximize(),
                                     HudWindowEffect::Close => {
+                                        window.hide();
                                         if is_daemon {
-                                            window.hide();
                                             window_visible = false;
                                         } else {
                                             running = false;
@@ -581,6 +589,9 @@ fn hydrate_and_run_loop(
                                 if controller.state.hud.keybinds_open {
                                     controller.state.hud.keybinds_open = false;
                                 }
+                                if controller.state.hud.zoom_popover_open {
+                                    controller.state.hud.zoom_popover_open = false;
+                                }
                                 if controller.state.hud.context_menu_open {
                                     controller.state.hud.context_menu_open = false;
                                 }
@@ -607,6 +618,7 @@ fn hydrate_and_run_loop(
                     }
                     MouseButton::Right if pressed => {
                         controller.state.hud.settings_open = false;
+                        controller.state.hud.zoom_popover_open = false;
                         controller.state.hud.context_menu_pos = [x, y];
                         controller.state.hud.context_menu_open = true;
                         controller.state.hud.on_pointer_activity();
@@ -672,6 +684,47 @@ fn hydrate_and_run_loop(
                     modifiers,
                     ..
                 } => {
+                    if controller.state.hud.zoom_popover_open && !modifiers.ctrl && !modifiers.alt {
+                        match key {
+                            vitro_win32::VirtualKey::Digit(d) if d <= 9 => {
+                                if controller.state.hud.zoom_input_text.len() < 4 {
+                                    controller
+                                        .state
+                                        .hud
+                                        .zoom_input_text
+                                        .push((b'0' + d) as char);
+                                    needs_redraw = true;
+                                }
+                                continue;
+                            }
+                            vitro_win32::VirtualKey::Backspace => {
+                                controller.state.hud.zoom_input_text.pop();
+                                needs_redraw = true;
+                                continue;
+                            }
+                            vitro_win32::VirtualKey::Enter => {
+                                if let Ok(pct) = controller.state.hud.zoom_input_text.parse::<f32>()
+                                {
+                                    let z = (pct.clamp(2.0, 6400.0)) / 100.0;
+                                    let center = controller.state.viewport.center();
+                                    controller.state.camera.zoom_to_at(
+                                        z,
+                                        center,
+                                        controller.state.viewport,
+                                    );
+                                }
+                                controller.state.hud.zoom_popover_open = false;
+                                needs_redraw = true;
+                                continue;
+                            }
+                            vitro_win32::VirtualKey::Escape => {
+                                controller.state.hud.zoom_popover_open = false;
+                                needs_redraw = true;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     let insp_ctx = controller.inspector_context_active();
                     if let Some(action) = action_from_win32_key(key, modifiers, insp_ctx) {
                         cmds.extend(controller.dispatch_action(action));
@@ -955,6 +1008,15 @@ fn hydrate_and_run_loop(
             false
         };
 
+        // Auto-hide mouse cursor in fullscreen once HUD fades out on idle
+        let hide_cursor = controller.state.hud.fullscreen
+            && !controller.state.hud.visible
+            && !controller.state.hud.settings_open
+            && !controller.state.hud.context_menu_open
+            && !controller.state.hud.keybinds_open
+            && !controller.state.hud.zoom_popover_open;
+        window.set_cursor_hidden(hide_cursor);
+
         // Keep camera safe-area insets synced with top/bottom chrome & filmstrip
         let safe_insets = HudLayout::safe_content_insets(&controller.state);
         controller
@@ -1023,6 +1085,8 @@ fn hydrate_and_run_loop(
         }
     }
 
+    // Hide window BEFORE tearing down DirectComposition / DXGI swapchain to eliminate any exit flash.
+    window.hide();
     drop(owned_ipc_server);
     Ok(())
 }

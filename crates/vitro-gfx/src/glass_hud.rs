@@ -115,6 +115,12 @@ pub enum HudControl {
     KeybindsModalBackground,
     KeybindsCloseButton,
 
+    // Zoom Presets & Exact Percentage Input Popover
+    ZoomPopoverBackground,
+    ZoomInputBox,
+    ZoomPresetFit,
+    ZoomPreset(u16),
+
     // Right-Click Canvas Context Menu
     ContextMenuBackground,
     CtxZoomSlider,
@@ -197,6 +203,9 @@ pub struct HudLayout {
     /// Centered frosted glass Keybinds Cheat Sheet modal.
     pub keybinds_modal: Option<RectF>,
     pub keybinds_modal_opacity: f32,
+    /// Frosted glass Zoom Presets + Exact % Input popover.
+    pub zoom_popover: Option<RectF>,
+    pub zoom_popover_opacity: f32,
     /// Right-click frosted glass Context Menu (Zoom slider, View transforms, OS actions).
     pub context_menu: Option<RectF>,
     pub context_menu_opacity: f32,
@@ -914,6 +923,68 @@ impl HudLayout {
             }
         }
 
+        // 6c. Zoom Presets + Exact % Input Popover (Chrome-style pop-up animation)
+        let zp_anim = state.hud.zoom_popover_anim.clamp(0.0, 1.0);
+        if zp_anim > 0.01 && vp_h >= 160.0 * s {
+            let ease = 1.0 - (1.0 - zp_anim).powi(3);
+            let pop_w = (188.0 * s).min((vp_w - 2.0 * margin).max(150.0 * s));
+            let pop_h = 132.0 * s;
+            let slide_y = (1.0 - ease) * (8.0 * s);
+            let (raw_x, raw_y) = if let Some([ax, ay]) = state.hud.zoom_popover_anchor {
+                (ax - pop_w * 0.5, ay - pop_h - 8.0 * s)
+            } else if let Some(zr) = layout.control_rect(HudControl::ZoomToggle) {
+                (zr.right() - pop_w, zr.y - pop_h - 8.0 * s)
+            } else {
+                (vp_w - margin - pop_w, bottom_bar_top - pop_h - 8.0 * s)
+            };
+            let pop_x = raw_x.clamp(margin, (vp_w - margin - pop_w).max(margin));
+            let pop_y = raw_y.clamp(
+                top_bar_h + 6.0 * s,
+                (vp_h - bottom_bar_h - 6.0 * s - pop_h).max(top_bar_h + 6.0 * s),
+            );
+            let pop = RectF::new(pop_x, pop_y + slide_y, pop_w, pop_h);
+            layout.zoom_popover = Some(pop);
+            layout.zoom_popover_opacity = ease;
+
+            if state.hud.zoom_popover_open {
+                let pad = 10.0 * s;
+                let ix = pop.x + pad;
+                let iw = (pop.w - 2.0 * pad).max(40.0 * s);
+                let gap = 5.0 * s;
+                let input_y = pop.y + pad + 18.0 * s;
+                let input_h = 26.0 * s;
+                layout.controls.push(HudRegion {
+                    control: HudControl::ZoomInputBox,
+                    rect: RectF::new(ix, input_y, iw, input_h),
+                });
+
+                let grid_y = input_y + input_h + 8.0 * s;
+                let btn_h = 24.0 * s;
+                let col_w = (iw - gap * 2.0) / 3.0;
+                let presets = [
+                    HudControl::ZoomPresetFit,
+                    HudControl::ZoomPreset(25),
+                    HudControl::ZoomPreset(50),
+                    HudControl::ZoomPreset(100),
+                    HudControl::ZoomPreset(200),
+                    HudControl::ZoomPreset(400),
+                ];
+                for (idx, ctrl) in presets.into_iter().enumerate() {
+                    let row = idx / 3;
+                    let col = idx % 3;
+                    layout.controls.push(HudRegion {
+                        control: ctrl,
+                        rect: RectF::new(
+                            ix + (col_w + gap) * col as f32,
+                            grid_y + (btn_h + gap) * row as f32,
+                            col_w,
+                            btn_h,
+                        ),
+                    });
+                }
+            }
+        }
+
         // 7. Compact Squarish Glass Toast Notification Badge (optional countdown ring + Undo button)
         if let Some(toast) = &state.hud.active_toast {
             if toast.opacity > 0.01 {
@@ -951,6 +1022,14 @@ impl HudLayout {
         }
 
         // Append container background hit targets last so specific buttons win hit testing.
+        if let Some(r) = layout.zoom_popover {
+            if state.hud.zoom_popover_open {
+                layout.controls.push(HudRegion {
+                    control: HudControl::ZoomPopoverBackground,
+                    rect: r,
+                });
+            }
+        }
         if let Some(r) = layout.keybinds_modal {
             if state.hud.keybinds_open {
                 layout.controls.push(HudRegion {
@@ -1031,6 +1110,7 @@ impl HudLayout {
             || self.action_pill.is_some_and(|r| r.contains(x, y))
             || self.settings_pill.is_some_and(|r| r.contains(x, y))
             || self.settings_popover.is_some_and(|r| r.contains(x, y))
+            || self.zoom_popover.is_some_and(|r| r.contains(x, y))
             || self.keybinds_modal.is_some_and(|r| r.contains(x, y))
             || self.context_menu.is_some_and(|r| r.contains(x, y))
             || self.bottom_pill.is_some_and(|r| r.contains(x, y))
@@ -1047,6 +1127,7 @@ impl HudLayout {
             || self.action_pill.is_some()
             || self.settings_pill.is_some()
             || self.settings_popover.is_some()
+            || self.zoom_popover.is_some()
             || self.keybinds_modal.is_some()
             || self.context_menu.is_some()
             || self.bottom_pill.is_some()
@@ -1556,6 +1637,17 @@ impl GlassHudPass {
                 24.0 * s,
                 0.48,
                 6.0,
+            )?;
+        }
+        if let Some(rect) = layout.zoom_popover {
+            draw_panel(
+                rect,
+                r_popover,
+                popover_tint,
+                layout.zoom_popover_opacity,
+                20.0 * s,
+                0.44,
+                5.0,
             )?;
         }
 

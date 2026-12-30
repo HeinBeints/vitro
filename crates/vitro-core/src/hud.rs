@@ -150,6 +150,16 @@ pub struct HudState {
     pub filmstrip_anim: f32,
     /// Horizontal manual scroll offset inside the Filmstrip bar (in physical pixels).
     pub filmstrip_scroll: f32,
+    /// Whether the Zoom Presets + Exact % input popover is currently open.
+    pub zoom_popover_open: bool,
+    /// Smooth Chrome-style popup animation progress for Zoom popover (`0.0` .. `1.0`).
+    pub zoom_popover_anim: f32,
+    /// Anchor position `(x, y)` for the Zoom popover (`None` = anchored above bottom-right Zoom badge).
+    pub zoom_popover_anchor: Option<[f32; 2]>,
+    /// Live editable text buffer for exact zoom percentage input (digits only, e.g. `"137"`).
+    pub zoom_input_text: String,
+    /// Seconds the cursor has stayed continuously over the current hovered HUD control (for delayed tooltips).
+    pub hover_dwell_sec: f32,
     /// Live GitHub Releases update checker status.
     pub update_status: UpdateStatus,
     /// Whether the right-click context menu is currently open.
@@ -194,6 +204,11 @@ impl HudState {
             filmstrip_open: false,
             filmstrip_anim: 0.0,
             filmstrip_scroll: 0.0,
+            zoom_popover_open: false,
+            zoom_popover_anim: 0.0,
+            zoom_popover_anchor: None,
+            zoom_input_text: String::new(),
+            hover_dwell_sec: 0.0,
             update_status: UpdateStatus::Idle,
             context_menu_open: false,
             context_menu_pos: [0.0, 0.0],
@@ -302,6 +317,24 @@ impl HudState {
             animating = true;
         } else {
             self.filmstrip_anim = target_fs;
+        }
+
+        // Smooth Chrome-style popup animation for Zoom Presets popover.
+        let target_zp = if self.zoom_popover_open { 1.0 } else { 0.0 };
+        let zp_diff = target_zp - self.zoom_popover_anim;
+        if zp_diff.abs() > 0.005 {
+            let rate = if self.zoom_popover_open { 26.0 } else { 32.0 };
+            self.zoom_popover_anim =
+                (self.zoom_popover_anim + zp_diff * (1.0 - (-rate * dt).exp())).clamp(0.0, 1.0);
+            animating = true;
+        } else {
+            self.zoom_popover_anim = target_zp;
+        }
+
+        // Advance tooltip dwell timer smoothly while hovering a HUD control (stops once tooltip is visible).
+        if self.pointer_over_hud && self.hover_dwell_sec < 0.45 {
+            self.hover_dwell_sec = (self.hover_dwell_sec + dt).min(0.45);
+            animating = true;
         }
 
         // Smooth Chrome-style popup animation for Right-Click Context Menu.

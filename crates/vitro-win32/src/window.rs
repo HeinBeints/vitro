@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE,
-    HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
+    HCURSOR, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT,
     HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_NOTOPMOST,
     HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZEWE, IMAGE_ICON,
     LR_DEFAULTCOLOR, MINMAXINFO, MSG, MWMO_ALERTABLE, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS,
@@ -460,6 +460,7 @@ struct WindowInner {
     backdrop: Cell<WindowBackdrop>,
     tracking_mouse: Cell<bool>,
     cursor_shape: Cell<CursorShape>,
+    cursor_hidden: Cell<bool>,
     hit_test: RefCell<Option<HitTestCallback>>,
     live_resize: RefCell<Option<LiveResizeCallback>>,
     #[cfg(windows)]
@@ -477,6 +478,7 @@ impl WindowInner {
             backdrop: Cell::new(backdrop),
             tracking_mouse: Cell::new(false),
             cursor_shape: Cell::new(CursorShape::Arrow),
+            cursor_hidden: Cell::new(false),
             hit_test: RefCell::new(None),
             live_resize: RefCell::new(None),
             #[cfg(windows)]
@@ -734,9 +736,28 @@ impl VitroWindow {
         let inner = unsafe { &*self.inner };
         if inner.cursor_shape.get() != shape {
             inner.cursor_shape.set(shape);
-            #[cfg(windows)]
-            unsafe {
-                apply_cursor_shape(shape);
+            if !inner.cursor_hidden.get() {
+                #[cfg(windows)]
+                unsafe {
+                    apply_cursor_shape(shape);
+                }
+            }
+        }
+    }
+
+    /// Hides or restores the mouse cursor inside client areas (used for fullscreen auto-hide).
+    pub fn set_cursor_hidden(&self, hidden: bool) {
+        let inner = unsafe { &*self.inner };
+        if inner.cursor_hidden.get() == hidden {
+            return;
+        }
+        inner.cursor_hidden.set(hidden);
+        #[cfg(windows)]
+        unsafe {
+            if hidden {
+                SetCursor(HCURSOR::default());
+            } else {
+                apply_cursor_shape(inner.cursor_shape.get());
             }
         }
     }
@@ -960,6 +981,8 @@ impl Drop for VitroWindow {
         #[cfg(windows)]
         unsafe {
             if !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
+                // Hide before DestroyWindow so DirectComposition teardown never flashes a raw frame.
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -1560,7 +1583,11 @@ unsafe extern "system" fn main_wnd_proc(
         WM_SETCURSOR => {
             let hit = (lparam.0 & 0xFFFF) as u16 as u32;
             if hit == HTCLIENT {
-                apply_cursor_shape(inner.cursor_shape.get());
+                if inner.cursor_hidden.get() {
+                    SetCursor(HCURSOR::default());
+                } else {
+                    apply_cursor_shape(inner.cursor_shape.get());
+                }
                 return LRESULT(1);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)

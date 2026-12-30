@@ -256,6 +256,10 @@ impl D2dOverlay {
         if let Some(modal) = layout.keybinds_modal {
             self.draw_keybinds_modal(modal, layout.keybinds_modal_opacity, layout, hovered);
         }
+        if let Some(zp) = layout.zoom_popover {
+            self.draw_zoom_popover(zp, layout.zoom_popover_opacity, state, layout, hovered);
+        }
+        self.draw_hover_tooltip(state, layout, hovered);
 
         unsafe {
             self.ctx
@@ -1106,6 +1110,205 @@ impl D2dOverlay {
                 }
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Zoom Presets + Exact Percentage Input Popover
+    // -----------------------------------------------------------------------
+    fn draw_zoom_popover(
+        &self,
+        pop: RectF,
+        alpha: f32,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
+        let pad = 10.0 * s;
+        let ix = pop.x + pad;
+        let iw = (pop.w - 2.0 * pad).max(40.0 * s);
+        let fmts = self.formats.as_ref().unwrap();
+
+        self.draw_text(
+            "ZOOM",
+            &fmts.small,
+            RectF::new(ix, pop.y + pad - 2.0 * s, iw * 0.5, 16.0 * s),
+            rgba(0.62, 0.65, 0.70, 0.92 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+        self.draw_text(
+            "Type % · Enter",
+            &fmts.small,
+            RectF::new(ix + iw * 0.35, pop.y + pad - 2.0 * s, iw * 0.65, 16.0 * s),
+            rgba(0.56, 0.59, 0.65, 0.85 * alpha),
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+
+        if let Some(ir) = layout.control_rect(HudControl::ZoomInputBox) {
+            self.fill_rounded(ir, 6.0 * s, rgba(0.0, 0.0, 0.0, 0.34 * alpha));
+            self.stroke_rounded(ir, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.38 * alpha), 1.1 * s);
+            let display = if state.hud.zoom_input_text.is_empty() {
+                format!("{:.0}", state.camera.zoom_percent())
+            } else {
+                state.hud.zoom_input_text.clone()
+            };
+            self.draw_text(
+                &format!("{display}|"),
+                &fmts.mono,
+                RectF::new(ir.x + 8.0 * s, ir.y, ir.w - 26.0 * s, ir.h),
+                rgba(0.98, 0.99, 1.0, 0.98 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            self.draw_text(
+                "%",
+                &fmts.mono,
+                RectF::new(ir.x, ir.y, ir.w - 8.0 * s, ir.h),
+                rgba(0.62, 0.65, 0.70, 0.90 * alpha),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        let cur_pct = state.camera.zoom_percent().round() as u16;
+        let is_fit = state.camera.mode() == ZoomMode::Fit;
+        let items: [(HudControl, &str, bool); 6] = [
+            (HudControl::ZoomPresetFit, "Fit", is_fit),
+            (HudControl::ZoomPreset(25), "25%", !is_fit && cur_pct == 25),
+            (HudControl::ZoomPreset(50), "50%", !is_fit && cur_pct == 50),
+            (
+                HudControl::ZoomPreset(100),
+                "100%",
+                !is_fit && cur_pct == 100,
+            ),
+            (
+                HudControl::ZoomPreset(200),
+                "200%",
+                !is_fit && cur_pct == 200,
+            ),
+            (
+                HudControl::ZoomPreset(400),
+                "400%",
+                !is_fit && cur_pct == 400,
+            ),
+        ];
+
+        for (ctrl, label, active) in items {
+            let Some(r) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let hover = hovered == Some(ctrl);
+            let bg = if active {
+                rgba(1.0, 1.0, 1.0, 0.18 * alpha)
+            } else if hover {
+                rgba(1.0, 1.0, 1.0, 0.11 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.05 * alpha)
+            };
+            self.fill_rounded(r, 6.0 * s, bg);
+            if active {
+                self.stroke_rounded(r, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.30 * alpha), 1.0 * s);
+            }
+            self.draw_text(
+                label,
+                &fmts.small,
+                r,
+                rgba(0.95, 0.96, 0.98, if active { 0.98 } else { 0.86 } * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Subtle Hover Tooltips (Icon Buttons + Filmstrip Thumbnail Filename)
+    // -----------------------------------------------------------------------
+    fn draw_hover_tooltip(
+        &self,
+        state: &AppState,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let Some(ctrl) = hovered else {
+            return;
+        };
+        let Some(anchor) = layout.control_rect(ctrl) else {
+            return;
+        };
+
+        // Filmstrip thumbnails show filename immediately; icon buttons show after a brief 350ms dwell.
+        let (label, prefer_above): (String, bool) = match ctrl {
+            HudControl::FilmstripItem(idx) => {
+                let Some(name) = state
+                    .folder
+                    .entries()
+                    .get(idx)
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                else {
+                    return;
+                };
+                (name, true)
+            }
+            _ => {
+                if state.hud.hover_dwell_sec < 0.35 {
+                    return;
+                }
+                let text = match ctrl {
+                    HudControl::DeleteButton => ("Delete (Del)", false),
+                    HudControl::CopyButton => ("Copy Image (Ctrl+C)", false),
+                    HudControl::SaveExportButton => ("Save As / Export (Ctrl+S)", false),
+                    HudControl::PrintButton => ("Print (Ctrl+P)", false),
+                    HudControl::PinButton => ("Pin on Top (P)", false),
+                    HudControl::MinimizeButton => ("Minimize", false),
+                    HudControl::MaximizeButton => ("Maximize / Restore", false),
+                    HudControl::CloseButton => ("Close", false),
+                    HudControl::SettingsButton => ("Settings (Ctrl+,)", false),
+                    HudControl::FilmstripToggle => ("Filmstrip (H)", true),
+                    HudControl::InspectorButton => ("GPU Inspector (I)", true),
+                    HudControl::FitToWindowButton => ("Fit to Window (0)", true),
+                    HudControl::ZoomToggle | HudControl::CtxZoomReset => ("Zoom Presets", true),
+                    HudControl::BackdropCycle => ("Cycle Backdrop (B)", true),
+                    _ => return,
+                };
+                (text.0.to_string(), text.1)
+            }
+        };
+
+        let s = layout.dpi_scale;
+        let fmts = self.formats.as_ref().unwrap();
+        let vp_w = state.viewport.width.max(1.0);
+        let vp_h = state.viewport.height.max(1.0);
+        let pad_x = 8.0 * s;
+        let tip_h = 22.0 * s;
+        let tip_w = ((label.chars().count() as f32) * 5.8 * s + pad_x * 2.0)
+            .clamp(56.0 * s, (vp_w - 24.0 * s).max(56.0 * s));
+
+        let raw_x = anchor.x + (anchor.w - tip_w) * 0.5;
+        let tip_x = raw_x.clamp(8.0 * s, (vp_w - 8.0 * s - tip_w).max(8.0 * s));
+        let tip_y = if prefer_above {
+            (anchor.y - tip_h - 6.0 * s).max(8.0 * s)
+        } else {
+            (anchor.bottom() + 6.0 * s).min((vp_h - tip_h - 8.0 * s).max(8.0 * s))
+        };
+        let tip = RectF::new(tip_x, tip_y, tip_w, tip_h);
+
+        let bg = match layout.theme {
+            UiTheme::Discord => rgba(0.08, 0.085, 0.098, 0.96),
+            UiTheme::Onyx => rgba(0.03, 0.032, 0.038, 0.96),
+        };
+        self.fill_rounded(tip, 6.0 * s, bg);
+        self.stroke_rounded(tip, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.14), 1.0 * s);
+        self.draw_text(
+            &label,
+            &fmts.small,
+            RectF::new(tip.x + 4.0 * s, tip.y, (tip.w - 8.0 * s).max(10.0), tip.h),
+            rgba(0.95, 0.96, 0.98, 0.96),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
     }
 
     // -----------------------------------------------------------------------

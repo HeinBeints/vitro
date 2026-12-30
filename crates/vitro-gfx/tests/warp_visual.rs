@@ -926,6 +926,9 @@ fn discord_theme_settings_and_keybinds_visual_check() {
     state.hud.opacity = 1.0;
     state.hud.settings_open = true;
     state.hud.settings_anim = 1.0;
+    state.hud.zoom_popover_open = true;
+    state.hud.zoom_popover_anim = 1.0;
+    state.hud.zoom_input_text = "137".to_string();
     state
         .hud
         .show_undo_toast("Deleted photo_02.png", ToastKind::Success);
@@ -935,12 +938,14 @@ fn discord_theme_settings_and_keybinds_visual_check() {
     }
 
     renderer.upload_image(&img).expect("upload");
+    renderer.set_hovered_control(Some(HudControl::FilmstripItem(2)));
     renderer
         .render_frame(&state)
         .expect("render settings preview");
 
     let layout = renderer.hud_layout();
     assert!(layout.settings_popover.is_some());
+    assert!(layout.zoom_popover.is_some());
     assert!(layout.filmstrip_bar.is_some());
     assert!(layout.control_rect(HudControl::FitToWindowButton).is_some());
     assert!(layout.control_rect(HudControl::FilmstripToggle).is_some());

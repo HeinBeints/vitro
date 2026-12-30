@@ -55,6 +55,8 @@ pub fn cursor_for_hud_control(control: Option<HudControl>, dragging_canvas: bool
             | HudControl::ActionPillBackground
             | HudControl::SettingsPopoverBackground
             | HudControl::KeybindsModalBackground
+            | HudControl::ZoomPopoverBackground
+            | HudControl::ZoomInputBox
             | HudControl::ContextMenuBackground
             | HudControl::BottomBarBackground
             | HudControl::FilmstripBackground
@@ -144,6 +146,8 @@ pub fn handle_hud_click(
         HudControl::ActionPillBackground
         | HudControl::SettingsPopoverBackground
         | HudControl::KeybindsModalBackground
+        | HudControl::ZoomPopoverBackground
+        | HudControl::ZoomInputBox
         | HudControl::ContextMenuBackground
         | HudControl::BottomBarBackground
         | HudControl::FilmstripBackground
@@ -246,11 +250,16 @@ pub fn handle_hud_click(
             let cmds = apply_slider_value(controller, ActiveSlider::ContextZoom, hit.slider_t);
             (cmds, Some(ActiveSlider::ContextZoom), HudWindowEffect::None)
         }
-        HudControl::CtxZoomReset => (
-            controller.dispatch_action(Action::FitToViewport),
-            None,
-            HudWindowEffect::None,
-        ),
+        HudControl::CtxZoomReset => {
+            controller.state.hud.context_menu_open = false;
+            controller.state.hud.settings_open = false;
+            controller.state.hud.keybinds_open = false;
+            controller.state.hud.zoom_popover_anchor =
+                Some([hit.rect.x + hit.rect.w * 0.5, hit.rect.y]);
+            controller.state.hud.zoom_input_text.clear();
+            controller.state.hud.zoom_popover_open = true;
+            (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
         HudControl::CtxRotateCcw90 => (
             vec![
                 AppCommand::RotateActiveImageCcw90,
@@ -360,11 +369,34 @@ pub fn handle_hud_click(
             None,
             HudWindowEffect::None,
         ),
-        HudControl::ZoomToggle => (
-            controller.dispatch_action(Action::ToggleFitActual),
-            None,
-            HudWindowEffect::None,
-        ),
+        HudControl::ZoomToggle => {
+            let next = !controller.state.hud.zoom_popover_open;
+            controller.state.hud.settings_open = false;
+            controller.state.hud.context_menu_open = false;
+            controller.state.hud.keybinds_open = false;
+            controller.state.hud.zoom_popover_anchor = None;
+            controller.state.hud.zoom_input_text.clear();
+            controller.state.hud.zoom_popover_open = next;
+            (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
+        HudControl::ZoomPresetFit => {
+            controller.state.hud.zoom_popover_open = false;
+            (
+                controller.dispatch_action(Action::FitToViewport),
+                None,
+                HudWindowEffect::None,
+            )
+        }
+        HudControl::ZoomPreset(pct) => {
+            controller.state.hud.zoom_popover_open = false;
+            let z = (pct as f32 / 100.0).clamp(0.02, 64.0);
+            let center = controller.state.viewport.center();
+            controller
+                .state
+                .camera
+                .zoom_to_at(z, center, controller.state.viewport);
+            (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
         HudControl::FitToWindowButton => (
             controller.dispatch_action(Action::FitToViewport),
             None,

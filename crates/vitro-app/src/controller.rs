@@ -160,7 +160,10 @@ impl AppController {
                 cmds.push(AppCommand::RequestRedraw);
             }
             Action::DismissOrClose => {
-                if self.state.hud.keybinds_open {
+                if self.state.hud.zoom_popover_open {
+                    self.state.hud.zoom_popover_open = false;
+                    cmds.push(AppCommand::RequestRedraw);
+                } else if self.state.hud.keybinds_open {
                     self.state.hud.keybinds_open = false;
                     cmds.push(AppCommand::RequestRedraw);
                 } else if self.state.hud.context_menu_open {

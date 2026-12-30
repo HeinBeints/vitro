@@ -25,6 +25,7 @@ pub enum KeyCode {
     Down,
     Home,
     End,
+    F1,
     F11,
 }
 
@@ -46,6 +47,11 @@ pub enum Action {
     // Window & HUD
     TogglePin,
     ToggleFullscreen,
+    ToggleSettings,
+    ToggleKeybinds,
+    AdjustUiScale(f32),
+    ResetUiScale,
+    CyclePanMode,
     CycleBackdrop,
     DismissOrClose,
 
@@ -61,8 +67,11 @@ pub enum Action {
     CopyFilePath,
     CopyCursorPixel,
 
-    // v0.2 Quick Actions (Rotate, Print, Save/Export)
+    // v0.2 Quick Actions (View Transforms, Print, Save/Export)
     RotateCw90,
+    RotateCcw90,
+    FlipHorizontal,
+    FlipVertical,
     PrintImage,
     SaveOrExportImage,
 
@@ -96,6 +105,10 @@ pub fn resolve_shortcut(
     if mods.ctrl && mods.shift && !mods.alt {
         return match key {
             KeyCode::Char('C') => Some(Action::CopyFilePath),
+            KeyCode::Char('+') => Some(Action::AdjustUiScale(0.1)),
+            KeyCode::Char('-') => Some(Action::AdjustUiScale(-0.1)),
+            KeyCode::Char('0') => Some(Action::ResetUiScale),
+            KeyCode::Char('R') => Some(Action::RotateCcw90),
             _ => None,
         };
     }
@@ -108,6 +121,7 @@ pub fn resolve_shortcut(
             KeyCode::Char('S') => Some(Action::SaveOrExportImage),
             KeyCode::Char('P') => Some(Action::PrintImage),
             KeyCode::Char('R') => Some(Action::RotateCw90),
+            KeyCode::Char(',') => Some(Action::ToggleSettings),
             KeyCode::Char('0') => Some(Action::FitToViewport),
             KeyCode::Char('+') => Some(Action::ZoomIn),
             KeyCode::Char('-') => Some(Action::ZoomOut),
@@ -119,6 +133,9 @@ pub fn resolve_shortcut(
         return match key {
             KeyCode::Char('C') => Some(Action::CopyCursorPixel),
             KeyCode::Char('B') => Some(Action::CycleBackdrop),
+            KeyCode::Char('H') => Some(Action::FlipHorizontal),
+            KeyCode::Char('V') => Some(Action::FlipVertical),
+            KeyCode::Char('/') => Some(Action::ToggleKeybinds),
             KeyCode::Char('+') => Some(Action::AdjustEv(0.25)),
             KeyCode::Char('-') => Some(Action::AdjustEv(-0.25)),
             _ => None,
@@ -149,6 +166,8 @@ pub fn resolve_shortcut(
         KeyCode::Home => Some(Action::FirstImage),
         KeyCode::End => Some(Action::LastImage),
         KeyCode::Char('P') => Some(Action::TogglePin),
+        KeyCode::Char('W') => Some(Action::CyclePanMode),
+        KeyCode::F1 => Some(Action::ToggleKeybinds),
         KeyCode::F11 => Some(Action::ToggleFullscreen),
         KeyCode::Escape => Some(Action::DismissOrClose),
         KeyCode::Delete => Some(Action::DeleteToRecycleBin),

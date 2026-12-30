@@ -4,7 +4,7 @@
 //! Glass Toast Badge, and 300px Right-Side Option 2 Inspector Drawer, and runs
 //! the Dual-Kawase blur + SDF composite pass (`shaders/glass_kawase.hlsl`).
 
-use vitro_core::{AppState, ChannelMode, InspectorState, ToneMapMode};
+use vitro_core::{AppState, ChannelMode, InspectorState, PanMode, ToneMapMode, UiTheme};
 use windows::Win32::Graphics::Direct3D::{
     D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
@@ -99,12 +99,21 @@ pub enum HudControl {
     SaveExportButton,
     PrintButton,
 
-    // Top-Right Circular Settings Pill & Popover
+    // Top-Right Squarish Settings Pill & Popover
     SettingsButton,
     SettingsPopoverBackground,
     UiScaleSlider,
     ResetUiScale,
+    ThemeOption(UiTheme),
+    PanModeOption(PanMode),
     WarmStandbyToggle,
+    ShowKeybindsButton,
+    OpenGitHubButton,
+    CheckUpdateButton,
+
+    // Centered Keybinds Cheat Sheet Modal
+    KeybindsModalBackground,
+    KeybindsCloseButton,
 
     // Right-Click Canvas Context Menu
     ContextMenuBackground,
@@ -162,6 +171,7 @@ pub struct HudRegion {
 #[derive(Debug, Clone, Default)]
 pub struct HudLayout {
     pub dpi_scale: f32,
+    pub theme: UiTheme,
     /// Full-width narrow universal frosted top title bar (always visible unless fullscreen).
     pub top_pill: Option<RectF>,
     pub top_pill_opacity: f32,
@@ -171,10 +181,13 @@ pub struct HudLayout {
     /// Top-right circular glass settings pill below top bar.
     pub settings_pill: Option<RectF>,
     pub settings_pill_opacity: f32,
-    /// Frosted glass Settings popover (UI Scale slider, Warm Standby toggle).
+    /// Frosted glass Settings popover (UI Scale, Theme, Panning, Warm Standby, Keybinds, Updates).
     pub settings_popover: Option<RectF>,
     pub settings_popover_opacity: f32,
     pub ui_scale_slider_track: RectF,
+    /// Centered frosted glass Keybinds Cheat Sheet modal.
+    pub keybinds_modal: Option<RectF>,
+    pub keybinds_modal_opacity: f32,
     /// Right-click frosted glass Context Menu (Zoom slider, View transforms, OS actions).
     pub context_menu: Option<RectF>,
     pub context_menu_opacity: f32,
@@ -223,6 +236,7 @@ impl HudLayout {
 
         let mut layout = Self {
             dpi_scale: s,
+            theme: state.config.theme,
             ..Default::default()
         };
 
@@ -461,11 +475,12 @@ impl HudLayout {
             if settings_anim > 0.01 {
                 // Smooth cubic-out Chrome-style pop-up animation (slight drop-in + fade)
                 let ease = 1.0 - (1.0 - settings_anim).powi(3);
-                let pop_w = (244.0 * s).min((usable_w - 2.0 * margin).max(168.0 * s));
-                let pop_h = 148.0 * s;
+                let pop_w = (278.0 * s).min((usable_w - 2.0 * margin).max(200.0 * s));
+                let pop_h = 344.0 * s;
                 let slide_y = (1.0 - ease) * (-8.0 * s);
                 let pop_x = (pill.right() - pop_w).max(margin);
-                let pop_y = pill.bottom() + 8.0 * s + slide_y;
+                let pop_y = (pill.bottom() + 8.0 * s + slide_y)
+                    .min((vp_h - bottom_bar_h - margin - pop_h).max(top_bar_h + 6.0 * s));
                 let pop = RectF::new(pop_x, pop_y, pop_w, pop_h);
                 layout.settings_popover = Some(pop);
                 layout.settings_popover_opacity = ease;
@@ -474,21 +489,24 @@ impl HudLayout {
                     let pad = 12.0 * s;
                     let inner_x = pop.x + pad;
                     let inner_w = (pop.w - 2.0 * pad).max(40.0 * s);
+                    let gap = 5.0 * s;
 
-                    let reset_w = 56.0 * s;
-                    let reset_h = 24.0 * s;
+                    // Header Reset button
+                    let reset_w = 54.0 * s;
+                    let reset_h = 22.0 * s;
                     layout.controls.push(HudRegion {
                         control: HudControl::ResetUiScale,
                         rect: RectF::new(
                             inner_x + inner_w - reset_w,
-                            pop.y + pad - 2.0 * s,
+                            pop.y + pad - 1.0 * s,
                             reset_w,
                             reset_h,
                         ),
                     });
 
-                    let slider_y = pop.y + pad + 48.0 * s;
-                    let slider_h = 22.0 * s;
+                    // 1. UI Scale slider
+                    let slider_y = pop.y + pad + 44.0 * s;
+                    let slider_h = 20.0 * s;
                     let slider_rect = RectF::new(inner_x, slider_y, inner_w, slider_h);
                     layout.ui_scale_slider_track = slider_rect;
                     layout.controls.push(HudRegion {
@@ -496,11 +514,66 @@ impl HudLayout {
                         rect: slider_rect,
                     });
 
-                    let ws_y = pop.y + pad + 88.0 * s;
-                    let ws_h = 34.0 * s;
+                    // 2. Theme segmented buttons (Discord | Onyx)
+                    let theme_y = pop.y + pad + 92.0 * s;
+                    let seg_h = 26.0 * s;
+                    let half_w = (inner_w - gap) * 0.5;
+                    layout.controls.push(HudRegion {
+                        control: HudControl::ThemeOption(UiTheme::Discord),
+                        rect: RectF::new(inner_x, theme_y, half_w, seg_h),
+                    });
+                    layout.controls.push(HudRegion {
+                        control: HudControl::ThemeOption(UiTheme::Onyx),
+                        rect: RectF::new(inner_x + half_w + gap, theme_y, half_w, seg_h),
+                    });
+
+                    // 3. Panning segmented buttons (Fluid | Stiff | Free)
+                    let pan_y = pop.y + pad + 144.0 * s;
+                    let third_w = (inner_w - gap * 2.0) / 3.0;
+                    for (idx, mode) in [PanMode::Fluid, PanMode::Stiff, PanMode::Free]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        layout.controls.push(HudRegion {
+                            control: HudControl::PanModeOption(mode),
+                            rect: RectF::new(
+                                inner_x + (third_w + gap) * idx as f32,
+                                pan_y,
+                                third_w,
+                                seg_h,
+                            ),
+                        });
+                    }
+
+                    // 4. Warm Standby toggle row
+                    let ws_y = pop.y + pad + 184.0 * s;
+                    let ws_h = 30.0 * s;
                     layout.controls.push(HudRegion {
                         control: HudControl::WarmStandbyToggle,
-                        rect: RectF::new(inner_x - 4.0 * s, ws_y, inner_w + 8.0 * s, ws_h),
+                        rect: RectF::new(inner_x, ws_y, inner_w, ws_h),
+                    });
+
+                    // 5. Show Keybinds button
+                    let kb_y = pop.y + pad + 220.0 * s;
+                    let kb_h = 28.0 * s;
+                    layout.controls.push(HudRegion {
+                        control: HudControl::ShowKeybindsButton,
+                        rect: RectF::new(inner_x, kb_y, inner_w, kb_h),
+                    });
+
+                    // 6. Footer: clickable Open Source GitHub row + Check/Install Update button
+                    let gh_y = pop.y + pad + 262.0 * s;
+                    let gh_h = 22.0 * s;
+                    layout.controls.push(HudRegion {
+                        control: HudControl::OpenGitHubButton,
+                        rect: RectF::new(inner_x, gh_y, inner_w, gh_h),
+                    });
+
+                    let upd_y = pop.y + pad + 290.0 * s;
+                    let upd_h = 28.0 * s;
+                    layout.controls.push(HudRegion {
+                        control: HudControl::CheckUpdateButton,
+                        rect: RectF::new(inner_x, upd_y, inner_w, upd_h),
                     });
                 }
             }
@@ -559,16 +632,25 @@ impl HudLayout {
             let left_r = RectF::new(margin, mid_y, arrow_w, arrow_h);
             let right_r = RectF::new(usable_w - margin - arrow_w, mid_y, arrow_w, arrow_h);
             layout.left_arrow = Some(left_r);
-            layout.right_arrow = Some(right_r);
             layout.arrow_opacity = hud_opacity;
             layout.controls.push(HudRegion {
                 control: HudControl::PrevImage,
                 rect: left_r,
             });
-            layout.controls.push(HudRegion {
-                control: HudControl::NextImage,
-                rect: right_r,
+            // Hide the right navigation arrow if the open Settings popover overlaps it
+            let right_blocked = layout.settings_popover.is_some_and(|p| {
+                right_r.x < p.right()
+                    && right_r.right() > p.x
+                    && right_r.y < p.bottom()
+                    && right_r.bottom() > p.y
             });
+            if !right_blocked {
+                layout.right_arrow = Some(right_r);
+                layout.controls.push(HudRegion {
+                    control: HudControl::NextImage,
+                    rect: right_r,
+                });
+            }
         }
 
         // 6. Right-Click Frosted Context Menu (Zoom slider, View transforms, OS actions)
@@ -664,13 +746,42 @@ impl HudLayout {
             }
         }
 
-        // 7. Floating Glass Toast Notification Badge
+        // 6b. Centered Keybinds Cheat Sheet Modal (Chrome-style pop-up animation)
+        let kb_anim = state.hud.keybinds_anim.clamp(0.0, 1.0);
+        if kb_anim > 0.01 && vp_h >= 220.0 * s {
+            let ease = 1.0 - (1.0 - kb_anim).powi(3);
+            let modal_w = (552.0 * s).min((vp_w - 2.0 * margin).max(260.0 * s));
+            let modal_h =
+                (368.0 * s).min((vp_h - top_bar_h - bottom_bar_h - 2.0 * margin).max(200.0 * s));
+            let slide_y = (1.0 - ease) * (-8.0 * s);
+            let modal_x = (vp_w - modal_w) * 0.5;
+            let modal_y = top_bar_h + ((vp_h - top_bar_h - bottom_bar_h) - modal_h) * 0.5 + slide_y;
+            let modal = RectF::new(modal_x, modal_y, modal_w, modal_h);
+            layout.keybinds_modal = Some(modal);
+            layout.keybinds_modal_opacity = ease;
+
+            if state.hud.keybinds_open {
+                let pad = 14.0 * s;
+                let close_s = 24.0 * s;
+                layout.controls.push(HudRegion {
+                    control: HudControl::KeybindsCloseButton,
+                    rect: RectF::new(
+                        modal.right() - pad - close_s,
+                        modal.y + pad - 2.0 * s,
+                        close_s,
+                        close_s,
+                    ),
+                });
+            }
+        }
+
+        // 7. Compact Squarish Glass Toast Notification Badge (no colored dot)
         if let Some(toast) = &state.hud.active_toast {
             if toast.opacity > 0.01 {
-                let toast_h = 34.0 * s;
-                let est_w = ((toast.text.chars().count() as f32) * 6.2 * s + 42.0 * s)
-                    .clamp(112.0 * s, (usable_w - 2.0 * margin).max(112.0 * s));
-                let slide_y = (1.0 - toast.opacity) * 8.0 * s;
+                let toast_h = 28.0 * s;
+                let est_w = ((toast.text.chars().count() as f32) * 6.0 * s + 24.0 * s)
+                    .clamp(78.0 * s, (usable_w - 2.0 * margin).max(78.0 * s));
+                let slide_y = (1.0 - toast.opacity) * 6.0 * s;
                 let toast_x = ((usable_w - est_w) * 0.5).max(margin);
                 let toast_y =
                     (bottom_bar_top - 10.0 * s - toast_h + slide_y).max(top_bar_h + margin);
@@ -680,6 +791,14 @@ impl HudLayout {
         }
 
         // Append container background hit targets last so specific buttons win hit testing.
+        if let Some(r) = layout.keybinds_modal {
+            if state.hud.keybinds_open {
+                layout.controls.push(HudRegion {
+                    control: HudControl::KeybindsModalBackground,
+                    rect: r,
+                });
+            }
+        }
         if let Some(r) = layout.context_menu {
             if state.hud.context_menu_open {
                 layout.controls.push(HudRegion {
@@ -744,6 +863,7 @@ impl HudLayout {
             || self.action_pill.is_some_and(|r| r.contains(x, y))
             || self.settings_pill.is_some_and(|r| r.contains(x, y))
             || self.settings_popover.is_some_and(|r| r.contains(x, y))
+            || self.keybinds_modal.is_some_and(|r| r.contains(x, y))
             || self.context_menu.is_some_and(|r| r.contains(x, y))
             || self.bottom_pill.is_some_and(|r| r.contains(x, y))
             || self.left_arrow.is_some_and(|r| r.contains(x, y))
@@ -757,6 +877,7 @@ impl HudLayout {
             || self.action_pill.is_some()
             || self.settings_pill.is_some()
             || self.settings_popover.is_some()
+            || self.keybinds_modal.is_some()
             || self.context_menu.is_some()
             || self.bottom_pill.is_some()
             || self.left_arrow.is_some()
@@ -1080,7 +1201,25 @@ impl GlassHudPass {
         let flags = if is_scrgb { GLASS_FLAG_OUTPUT_SCRGB } else { 0 };
         let vp_size = [width.max(1) as f32, height.max(1) as f32];
 
-        // Dark Windows 11 glass recipe from Master Plan §3.3
+        let (bar_tint, pill_tint, popover_tint, rim_top_alpha) = match layout.theme {
+            UiTheme::Discord => (
+                [0.070, 0.073, 0.082, 0.92], // #121316 Discord top/bottom bar
+                [0.105, 0.110, 0.122, 0.92], // #1B1C20 lifted floating pills & arrows
+                [0.130, 0.136, 0.152, 0.96], // #212327 Discord popover/card surface
+                0.11,
+            ),
+            UiTheme::Onyx => (
+                [0.022, 0.023, 0.028, 0.90],
+                [0.024, 0.025, 0.030, 0.90],
+                [0.022, 0.023, 0.028, 0.95],
+                0.14,
+            ),
+        };
+
+        // Universal squarish corner radii across all chrome & popovers
+        let r_pill = 8.0 * s;
+        let r_popover = 10.0 * s;
+
         let draw_panel = |rect: RectF,
                           radius_px: f32,
                           tint: [f32; 4],
@@ -1096,12 +1235,12 @@ impl GlassHudPass {
                 corner_radius_px: radius_px,
                 border_width_px: (1.0 * s).max(1.0),
                 tint_color: tint,
-                rim_top_color: [1.0, 1.0, 1.0, 0.14],
+                rim_top_color: [1.0, 1.0, 1.0, rim_top_alpha],
                 rim_bottom_color: [1.0, 1.0, 1.0, 0.04],
                 shadow_color: [0.0, 0.0, 0.0, shadow_alpha],
                 shadow_offset_px: [0.0, shadow_offset_y * s],
                 shadow_radius_px: shadow_radius,
-                vibrancy: 1.08,
+                vibrancy: 1.06,
                 grain_strength: 1.0 / 255.0,
                 opacity,
                 flags,
@@ -1120,7 +1259,7 @@ impl GlassHudPass {
             draw_panel(
                 rect,
                 0.0,
-                [0.022, 0.023, 0.028, 0.90],
+                bar_tint,
                 layout.top_pill_opacity,
                 18.0 * s,
                 0.22,
@@ -1130,30 +1269,30 @@ impl GlassHudPass {
         if let Some(rect) = layout.action_pill {
             draw_panel(
                 rect,
-                rect.h * 0.5,
-                [0.024, 0.025, 0.030, 0.90],
+                r_pill,
+                pill_tint,
                 layout.action_pill_opacity,
                 16.0 * s,
-                0.38,
+                0.36,
                 4.0,
             )?;
         }
         if let Some(rect) = layout.settings_pill {
             draw_panel(
                 rect,
-                rect.h * 0.5,
-                [0.024, 0.025, 0.030, 0.90],
+                r_pill,
+                pill_tint,
                 layout.settings_pill_opacity,
                 16.0 * s,
-                0.38,
+                0.36,
                 4.0,
             )?;
         }
         if let Some(rect) = layout.settings_popover {
             draw_panel(
                 rect,
-                12.0 * s,
-                [0.022, 0.023, 0.028, 0.94],
+                r_popover,
+                popover_tint,
                 layout.settings_popover_opacity,
                 20.0 * s,
                 0.42,
@@ -1164,7 +1303,7 @@ impl GlassHudPass {
             draw_panel(
                 rect,
                 0.0,
-                [0.022, 0.023, 0.028, 0.90],
+                bar_tint,
                 layout.bottom_pill_opacity,
                 16.0 * s,
                 0.20,
@@ -1174,56 +1313,67 @@ impl GlassHudPass {
         if let Some(rect) = layout.left_arrow {
             draw_panel(
                 rect,
-                rect.w * 0.5,
-                [0.024, 0.025, 0.030, 0.86],
+                r_pill,
+                pill_tint,
                 layout.arrow_opacity,
                 12.0 * s,
-                0.34,
+                0.32,
                 3.0,
             )?;
         }
         if let Some(rect) = layout.right_arrow {
             draw_panel(
                 rect,
-                rect.w * 0.5,
-                [0.024, 0.025, 0.030, 0.86],
+                r_pill,
+                pill_tint,
                 layout.arrow_opacity,
                 12.0 * s,
-                0.34,
+                0.32,
                 3.0,
             )?;
         }
         if let Some(rect) = layout.toast_pill {
             draw_panel(
                 rect,
-                rect.h * 0.5,
-                [0.024, 0.025, 0.030, 0.92],
+                r_pill,
+                popover_tint,
                 layout.toast_opacity,
-                16.0 * s,
-                0.38,
-                4.0,
+                14.0 * s,
+                0.34,
+                3.0,
             )?;
         }
         if let Some(rect) = layout.inspector_drawer {
             draw_panel(
                 rect,
-                14.0 * s,
-                [0.022, 0.023, 0.028, 0.92],
+                r_popover,
+                popover_tint,
                 layout.inspector_opacity,
                 20.0 * s,
-                0.42,
+                0.40,
                 5.0,
             )?;
         }
         if let Some(rect) = layout.context_menu {
             draw_panel(
                 rect,
-                12.0 * s,
-                [0.020, 0.021, 0.026, 0.95],
+                r_popover,
+                popover_tint,
                 layout.context_menu_opacity,
                 20.0 * s,
                 0.44,
                 5.0,
+            )?;
+        }
+        if let Some(rect) = layout.keybinds_modal {
+            draw_panel(
+                rect,
+                r_popover,
+                popover_tint,
+                layout.keybinds_modal_opacity,
+                24.0 * s,
+                0.48,
+                6.0,
             )?;
         }
 

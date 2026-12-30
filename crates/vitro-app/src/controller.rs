@@ -106,12 +106,56 @@ impl AppController {
                 cmds.push(AppCommand::SetFullscreen(self.state.hud.fullscreen));
                 cmds.push(AppCommand::RequestRedraw);
             }
+            Action::ToggleSettings => {
+                self.state.hud.context_menu_open = false;
+                self.state.hud.keybinds_open = false;
+                self.state.hud.settings_open = !self.state.hud.settings_open;
+                self.state.hud.on_pointer_activity();
+                cmds.push(AppCommand::RequestRedraw);
+            }
+            Action::ToggleKeybinds => {
+                self.state.hud.context_menu_open = false;
+                self.state.hud.settings_open = false;
+                self.state.hud.keybinds_open = !self.state.hud.keybinds_open;
+                cmds.push(AppCommand::RequestRedraw);
+            }
+            Action::AdjustUiScale(delta) => {
+                let next = ((self.state.config.ui_scale + delta) * 20.0).round() / 20.0;
+                self.state.config.ui_scale = next.clamp(0.75, 1.75);
+                self.state.hud.ui_scale_preview = None;
+                let _ = self.state.config.save_to_default_path();
+                self.state.hud.show_toast(
+                    format!("UI Scale {:.0}%", self.state.config.ui_scale * 100.0),
+                    ToastKind::Info,
+                );
+                cmds.push(AppCommand::RequestRedraw);
+            }
+            Action::ResetUiScale => {
+                self.state.config.ui_scale = 1.0;
+                self.state.hud.ui_scale_preview = None;
+                let _ = self.state.config.save_to_default_path();
+                self.state.hud.show_toast("UI Scale 100%", ToastKind::Info);
+                cmds.push(AppCommand::RequestRedraw);
+            }
+            Action::CyclePanMode => {
+                let next = self.state.config.pan_mode.next();
+                self.state.config.pan_mode = next;
+                self.state.camera.set_pan_mode(next, self.state.viewport);
+                let _ = self.state.config.save_to_default_path();
+                self.state
+                    .hud
+                    .show_toast(format!("Panning: {}", next.label()), ToastKind::Info);
+                cmds.push(AppCommand::RequestRedraw);
+            }
             Action::CycleBackdrop => {
                 self.state.hud.cycle_backdrop();
                 cmds.push(AppCommand::RequestRedraw);
             }
             Action::DismissOrClose => {
-                if self.state.hud.context_menu_open {
+                if self.state.hud.keybinds_open {
+                    self.state.hud.keybinds_open = false;
+                    cmds.push(AppCommand::RequestRedraw);
+                } else if self.state.hud.context_menu_open {
                     self.state.hud.context_menu_open = false;
                     cmds.push(AppCommand::RequestRedraw);
                 } else if self.state.hud.settings_open {
@@ -188,6 +232,15 @@ impl AppController {
             }
             Action::RotateCw90 => {
                 cmds.push(AppCommand::RotateActiveImageCw90);
+            }
+            Action::RotateCcw90 => {
+                cmds.push(AppCommand::RotateActiveImageCcw90);
+            }
+            Action::FlipHorizontal => {
+                cmds.push(AppCommand::FlipActiveImageHorizontal);
+            }
+            Action::FlipVertical => {
+                cmds.push(AppCommand::FlipActiveImageVertical);
             }
             Action::PrintImage => {
                 cmds.push(AppCommand::PrintActiveFile);
@@ -505,6 +558,36 @@ impl AppController {
                 self.state
                     .camera
                     .on_viewport_resize(self.state.viewport, true);
+                cmds.push(AppCommand::RequestRedraw);
+            }
+            AppEvent::UpdateStatusChanged { status, silent } => {
+                match &status {
+                    vitro_core::UpdateStatus::Available { version, .. } => {
+                        self.state.hud.show_toast(
+                            format!("Update v{version} available in Settings"),
+                            ToastKind::Info,
+                        );
+                    }
+                    vitro_core::UpdateStatus::UpToDate if !silent => {
+                        self.state
+                            .hud
+                            .show_toast("Vitro is up to date", ToastKind::Success);
+                    }
+                    vitro_core::UpdateStatus::Failed(err) if !silent => {
+                        self.state
+                            .hud
+                            .show_toast(format!("Update check failed: {err}"), ToastKind::Error);
+                    }
+                    vitro_core::UpdateStatus::Installing { version } => {
+                        self.state.hud.show_toast(
+                            format!("Installing v{version}, restarting…"),
+                            ToastKind::Success,
+                        );
+                        cmds.push(AppCommand::CloseWindow);
+                    }
+                    _ => {}
+                }
+                self.state.hud.update_status = status;
                 cmds.push(AppCommand::RequestRedraw);
             }
         }

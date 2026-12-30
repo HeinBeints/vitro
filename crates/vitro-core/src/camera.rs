@@ -1,5 +1,7 @@
 //! 120–240 Hz critically-damped spring camera with cursor-anchored zoom,
-//! inertial pan, Fit / 1:1 toggle, and soft viewport bounds clamping.
+//! configurable Fluid / Stiff / Free pan modes, Fit / 1:1 toggle, and viewport bounds clamping.
+
+use crate::config::PanMode;
 
 /// Viewport dimensions in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,6 +109,7 @@ pub struct SpringCamera {
     omega: f32,
 
     mode: ZoomMode,
+    pan_mode: PanMode,
 }
 
 impl Default for SpringCamera {
@@ -143,6 +146,26 @@ impl SpringCamera {
             max_zoom: Self::DEFAULT_MAX_ZOOM,
             omega: Self::DEFAULT_OMEGA,
             mode: ZoomMode::Fit,
+            pan_mode: PanMode::Fluid,
+        }
+    }
+
+    #[inline]
+    pub fn pan_mode(&self) -> PanMode {
+        self.pan_mode
+    }
+
+    /// Updates camera panning physics behavior (`Fluid`, `Stiff`, or `Free`) and re-clamps bounds.
+    pub fn set_pan_mode(&mut self, pan_mode: PanMode, viewport: Viewport) {
+        self.pan_mode = pan_mode;
+        self.clamp_target_pan(viewport);
+        if pan_mode == PanMode::Stiff {
+            self.log_zoom = self.target_log_zoom;
+            self.log_zoom_vel = 0.0;
+            self.pan_x = self.target_pan_x;
+            self.pan_y = self.target_pan_y;
+            self.pan_vel_x = 0.0;
+            self.pan_vel_y = 0.0;
         }
     }
 
@@ -207,7 +230,7 @@ impl SpringCamera {
         self.target_pan_y = 0.0;
         self.mode = ZoomMode::Fit;
 
-        if snap {
+        if snap || self.pan_mode == PanMode::Stiff {
             self.log_zoom = self.target_log_zoom;
             self.log_zoom_vel = 0.0;
             self.pan_x = 0.0;
@@ -274,6 +297,14 @@ impl SpringCamera {
         self.mode = ZoomMode::Free;
 
         self.clamp_target_pan(viewport);
+        if self.pan_mode == PanMode::Stiff {
+            self.log_zoom = self.target_log_zoom;
+            self.log_zoom_vel = 0.0;
+            self.pan_x = self.target_pan_x;
+            self.pan_y = self.target_pan_y;
+            self.pan_vel_x = 0.0;
+            self.pan_vel_y = 0.0;
+        }
     }
 
     /// Begins an interactive mouse drag pan.
@@ -290,6 +321,28 @@ impl SpringCamera {
 
     /// Updates drag offset by `(dx, dy)` screen pixels over `dt_sec`.
     pub fn drag_by(&mut self, dx: f32, dy: f32, dt_sec: f32, viewport: Viewport) {
+        let (max_x, max_y) = self.pan_bounds(self.zoom(), viewport);
+        if self.pan_mode == PanMode::Stiff {
+            // Windows Photos-style: linear 1:1 tracking, impossible moves are strictly blocked.
+            if max_x <= 0.5 && max_y <= 0.5 {
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                self.target_pan_x = 0.0;
+                self.target_pan_y = 0.0;
+                return;
+            }
+            self.pan_x = (self.pan_x + dx).clamp(-max_x, max_x);
+            self.pan_y = (self.pan_y + dy).clamp(-max_y, max_y);
+            self.target_pan_x = self.pan_x;
+            self.target_pan_y = self.pan_y;
+            self.drag_vel_x = 0.0;
+            self.drag_vel_y = 0.0;
+            self.pan_vel_x = 0.0;
+            self.pan_vel_y = 0.0;
+            self.mode = ZoomMode::Free;
+            return;
+        }
+
         self.pan_x += dx;
         self.pan_y += dy;
         self.target_pan_x = self.pan_x;
@@ -305,9 +358,13 @@ impl SpringCamera {
         self.drag_vel_y = self.drag_vel_y * (1.0 - alpha) + inst_vy * alpha;
 
         // Softly clamp target while allowing slight rubber-band feel during drag.
-        let (max_x, max_y) = self.pan_bounds(self.zoom(), viewport);
-        self.pan_x = self.pan_x.clamp(-max_x - 80.0, max_x + 80.0);
-        self.pan_y = self.pan_y.clamp(-max_y - 80.0, max_y + 80.0);
+        let slack = if self.pan_mode == PanMode::Free {
+            48.0
+        } else {
+            80.0
+        };
+        self.pan_x = self.pan_x.clamp(-max_x - slack, max_x + slack);
+        self.pan_y = self.pan_y.clamp(-max_y - slack, max_y + slack);
         self.target_pan_x = self.pan_x;
         self.target_pan_y = self.pan_y;
     }
@@ -318,6 +375,17 @@ impl SpringCamera {
             return;
         }
         self.dragging = false;
+
+        if self.pan_mode == PanMode::Stiff {
+            self.drag_vel_x = 0.0;
+            self.drag_vel_y = 0.0;
+            self.pan_vel_x = 0.0;
+            self.pan_vel_y = 0.0;
+            self.clamp_target_pan(viewport);
+            self.pan_x = self.target_pan_x;
+            self.pan_y = self.target_pan_y;
+            return;
+        }
 
         // Project inertial glide target based on release velocity (`tau = 0.14s`).
         let inertia_tau = 0.14;
@@ -337,16 +405,31 @@ impl SpringCamera {
         self.target_pan_y += dy;
         self.mode = ZoomMode::Free;
         self.clamp_target_pan(viewport);
+        if self.pan_mode == PanMode::Stiff {
+            self.pan_x = self.target_pan_x;
+            self.pan_y = self.target_pan_y;
+            self.pan_vel_x = 0.0;
+            self.pan_vel_y = 0.0;
+        }
     }
 
     /// Maximum allowed absolute `(pan_x, pan_y)` for a given zoom & viewport.
-    /// When the zoomed image is smaller than the viewport along an axis, centers it (`0.0`).
+    /// - `Fluid` / `Stiff`: centers the image (`0.0`) when smaller than the viewport along an axis.
+    /// - `Free`: allows panning freely even when zoomed out, keeping at least a visible margin on screen.
     pub fn pan_bounds(&self, zoom: f32, viewport: Viewport) -> (f32, f32) {
         if !viewport.is_valid() {
             return (0.0, 0.0);
         }
         let img_w = self.image_width * zoom;
         let img_h = self.image_height * zoom;
+        if self.pan_mode == PanMode::Free {
+            // Keep at least min(img * 0.25, 96px) of the image inside the viewport so it's never lost.
+            let keep_x = (img_w * 0.25).min(96.0);
+            let keep_y = (img_h * 0.25).min(96.0);
+            let max_x = ((viewport.width + img_w) * 0.5 - keep_x).max(0.0);
+            let max_y = ((viewport.height + img_h) * 0.5 - keep_y).max(0.0);
+            return (max_x, max_y);
+        }
         let max_x = ((img_w - viewport.width) * 0.5).max(0.0);
         let max_y = ((img_h - viewport.height) * 0.5).max(0.0);
         (max_x, max_y)

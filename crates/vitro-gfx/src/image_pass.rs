@@ -324,14 +324,24 @@ impl ImagePass {
         let _span = vitro_trace::span("gfx", "ImagePass::draw");
 
         let clear_rgba = match state.hud.backdrop {
-            vitro_core::AlphaBackdrop::Dark => {
-                if is_scrgb {
-                    [0.008, 0.0085, 0.010, 1.0]
-                } else {
-                    // Rich Antigravity-style dark charcoal grey (#141518)
-                    [0.078, 0.082, 0.094, 1.0]
+            vitro_core::AlphaBackdrop::Dark => match state.config.theme {
+                vitro_core::UiTheme::Discord => {
+                    if is_scrgb {
+                        [0.013, 0.014, 0.016, 1.0]
+                    } else {
+                        // Discord-inspired warm dark graphite (#1E1F22)
+                        [0.118, 0.122, 0.133, 1.0]
+                    }
                 }
-            }
+                vitro_core::UiTheme::Onyx => {
+                    if is_scrgb {
+                        [0.008, 0.0085, 0.010, 1.0]
+                    } else {
+                        // Near-black Onyx charcoal (#141518)
+                        [0.078, 0.082, 0.094, 1.0]
+                    }
+                }
+            },
             vitro_core::AlphaBackdrop::Light => {
                 if is_scrgb {
                     [0.82, 0.82, 0.85, 1.0]

@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 
 use crate::camera::{SpringCamera, Viewport};
-use crate::config::{CullActionMode, VitroConfig};
+use crate::config::{CullActionMode, PanMode, UiTheme, VitroConfig};
 use crate::gallery::{DecodePriority, FolderState};
-use crate::hud::HudState;
+use crate::hud::{HudState, UpdateStatus};
 use crate::image::{DecodedImage, ExifSummary, ImageSourceFormat, PixelFormat};
 use crate::inspector::{HistogramData, InspectorState};
 use crate::undo::{FileAction, UndoCommand, UndoStack};
@@ -69,6 +69,19 @@ pub enum AppCommand {
     SetAsDesktopWallpaper,
     /// Toggle Warm Standby IPC listener live and persist to `vitro.toml`.
     SetWarmStandby(bool),
+    /// Switch UI theme (`Discord` | `Onyx`) live and persist to `vitro.toml`.
+    SetUiTheme(UiTheme),
+    /// Switch camera panning mode (`Fluid` | `Stiff` | `Free`) live and persist to `vitro.toml`.
+    SetPanMode(PanMode),
+    /// Open the Vitro GitHub repository page in the user's default browser.
+    OpenGitHubRepo,
+    /// Check GitHub Releases in the background for a newer Vitro version.
+    CheckForUpdates { silent: bool },
+    /// Download and install the available release update, then restart Vitro.
+    InstallUpdate {
+        version: String,
+        download_url: String,
+    },
     /// Launch Windows Print Pictures wizard for the active image file.
     PrintActiveFile,
     /// Copy the active image file as `CF_HDROP` for instant pasting/sharing into any app.
@@ -142,6 +155,8 @@ pub enum AppEvent {
     },
     /// Window client surface resized or DPI changed.
     WindowResized { width: u32, height: u32, dpi: u32 },
+    /// Background GitHub Releases update check or download progressed.
+    UpdateStatusChanged { status: UpdateStatus, silent: bool },
 }
 
 /// Lightweight summary of the currently displayed image retained in `AppState`.
@@ -204,6 +219,8 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: VitroConfig, viewport: Viewport, dpi: u32) -> Self {
         let hud = HudState::new(config.default_alpha_backdrop, config.hud_auto_hide_sec);
+        let mut camera = SpringCamera::default();
+        camera.set_pan_mode(config.pan_mode, viewport);
         Self {
             config,
             viewport,
@@ -211,7 +228,7 @@ impl AppState {
             monitor_width: 1920,
             monitor_height: 1080,
             monitor_is_hdr: false,
-            camera: SpringCamera::default(),
+            camera,
             inspector: InspectorState::new(),
             hud,
             folder: FolderState::new(),

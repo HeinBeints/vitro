@@ -87,6 +87,26 @@ impl ToastMessage {
     }
 }
 
+/// Live status of Vitro's background GitHub Releases update checker & self-updater.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        download_url: String,
+    },
+    Downloading {
+        version: String,
+    },
+    Installing {
+        version: String,
+    },
+    Failed(String),
+}
+
 /// Floating glass HUD pills, window chrome flags, toast badge, and animated playback controls.
 #[derive(Debug, Clone)]
 pub struct HudState {
@@ -110,6 +130,12 @@ pub struct HudState {
     pub settings_anim: f32,
     /// Transient preview value while dragging the UI Scale slider (committed on mouse release).
     pub ui_scale_preview: Option<f32>,
+    /// Whether the Keybinds Cheat Sheet modal is currently open.
+    pub keybinds_open: bool,
+    /// Smooth Chrome-style popup animation progress for Keybinds modal (`0.0` .. `1.0`).
+    pub keybinds_anim: f32,
+    /// Live GitHub Releases update checker status.
+    pub update_status: UpdateStatus,
     /// Whether the right-click context menu is currently open.
     pub context_menu_open: bool,
     /// Anchor position `(x, y)` in physical pixels where the user right-clicked.
@@ -147,6 +173,9 @@ impl HudState {
             settings_open: false,
             settings_anim: 0.0,
             ui_scale_preview: None,
+            keybinds_open: false,
+            keybinds_anim: 0.0,
+            update_status: UpdateStatus::Idle,
             context_menu_open: false,
             context_menu_pos: [0.0, 0.0],
             context_menu_anim: 0.0,
@@ -225,6 +254,18 @@ impl HudState {
             animating = true;
         } else {
             self.settings_anim = target_settings;
+        }
+
+        // Smooth Chrome-style popup animation for Keybinds Cheat Sheet modal.
+        let target_kb = if self.keybinds_open { 1.0 } else { 0.0 };
+        let kb_diff = target_kb - self.keybinds_anim;
+        if kb_diff.abs() > 0.005 {
+            let rate = if self.keybinds_open { 24.0 } else { 30.0 };
+            self.keybinds_anim =
+                (self.keybinds_anim + kb_diff * (1.0 - (-rate * dt).exp())).clamp(0.0, 1.0);
+            animating = true;
+        } else {
+            self.keybinds_anim = target_kb;
         }
 
         // Smooth Chrome-style popup animation for Right-Click Context Menu.

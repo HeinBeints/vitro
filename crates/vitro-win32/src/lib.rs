@@ -12,6 +12,7 @@ pub mod folder;
 pub mod ipc;
 pub mod register;
 pub mod shell_actions;
+pub mod updater;
 pub mod watcher;
 pub mod window;
 
@@ -43,8 +44,11 @@ pub use register::{
     REGISTERED_APP_NAME,
 };
 pub use shell_actions::{
-    copy_file_to_clipboard_hdrop, pick_save_as_path, print_file, resolve_export_format,
+    copy_file_to_clipboard_hdrop, open_url, pick_save_as_path, print_file, resolve_export_format,
     set_as_desktop_wallpaper, show_in_folder, ExportFormat, SaveDialogSelection,
+};
+pub use updater::{
+    check_for_update, download_and_install_update, is_newer_version, ReleaseUpdate, GITHUB_REPO_URL,
 };
 pub use watcher::ActiveFileWatcher;
 pub use window::{

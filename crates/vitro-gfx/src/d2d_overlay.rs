@@ -5,7 +5,9 @@
 //! highlights, EV/Gamma glass sliders, live GPU RGB+Luma histogram curves,
 //! cursor pixel probes, and EXIF metadata directly onto the DXGI backbuffer.
 
-use vitro_core::{AppState, ChannelMode, HistogramData, ToastKind, ToneMapMode};
+use vitro_core::{
+    AppState, ChannelMode, HistogramData, PanMode, ToastKind, ToneMapMode, UiTheme, UpdateStatus,
+};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
@@ -245,6 +247,9 @@ impl D2dOverlay {
         }
         if let Some(menu) = layout.context_menu {
             self.draw_context_menu(menu, layout.context_menu_opacity, state, layout, hovered);
+        }
+        if let Some(modal) = layout.keybinds_modal {
+            self.draw_keybinds_modal(modal, layout.keybinds_modal_opacity, layout, hovered);
         }
 
         unsafe {
@@ -563,7 +568,7 @@ impl D2dOverlay {
             } else {
                 rgba(1.0, 1.0, 1.0, 0.10 * alpha)
             };
-            self.fill_rounded(pill, pill.h * 0.5, fill);
+            self.fill_rounded(pill, 8.0 * s, fill);
         }
         let col = if active {
             rgba(1.0, 1.0, 1.0, 0.98 * alpha)
@@ -615,7 +620,7 @@ impl D2dOverlay {
 
         let display_scale = state.hud.ui_scale_preview.unwrap_or(state.config.ui_scale);
         let scale_pct = (display_scale * 100.0).round() as i32;
-        let label_y = pop.y + pad + 26.0 * s;
+        let label_y = pop.y + pad + 24.0 * s;
         self.draw_text(
             "UI Scale",
             &fmts.body,
@@ -633,7 +638,7 @@ impl D2dOverlay {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         );
 
-        // Monochrome frosted slider track + white fill + circular thumb
+        // Monochrome frosted slider track + white fill + thumb
         let track = layout.ui_scale_slider_track;
         let t = ((display_scale - 0.75) / 1.0).clamp(0.0, 1.0);
         let bar_h = 4.0 * s;
@@ -652,9 +657,9 @@ impl D2dOverlay {
         let thumb_x = track.x + track.w * t;
         let thumb_y = track.y + track.h * 0.5;
         let thumb_r = if hovered == Some(HudControl::UiScaleSlider) {
-            6.2 * s
+            6.0 * s
         } else {
-            5.2 * s
+            5.0 * s
         };
         unsafe {
             self.brush.SetColor(&rgba(0.98, 0.98, 1.0, 0.98 * alpha));
@@ -671,17 +676,91 @@ impl D2dOverlay {
             );
         }
 
-        // Divider + Warm Standby toggle row
-        let div_y = pop.y + pad + 78.0 * s;
+        // 2. Theme section (Discord | Onyx)
+        self.draw_text(
+            "THEME",
+            &fmts.small,
+            RectF::new(inner_x, pop.y + pad + 72.0 * s, inner_w, 16.0 * s),
+            rgba(0.62, 0.65, 0.70, 0.90 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+        for theme in [UiTheme::Discord, UiTheme::Onyx] {
+            let ctrl = HudControl::ThemeOption(theme);
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let active = state.config.theme == theme;
+            let hover = hovered == Some(ctrl);
+            let bg = if active {
+                rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+            } else if hover {
+                rgba(1.0, 1.0, 1.0, 0.10 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.04 * alpha)
+            };
+            self.fill_rounded(rect, 6.0 * s, bg);
+            if active {
+                self.stroke_rounded(rect, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.28 * alpha), 1.0 * s);
+            }
+            self.draw_text(
+                theme.label(),
+                &fmts.small,
+                rect,
+                rgba(0.94, 0.95, 0.97, if active { 0.98 } else { 0.80 } * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        // 3. Panning behavior section (Fluid | Stiff | Free)
+        self.draw_text(
+            "PANNING",
+            &fmts.small,
+            RectF::new(inner_x, pop.y + pad + 124.0 * s, inner_w, 16.0 * s),
+            rgba(0.62, 0.65, 0.70, 0.90 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+        for mode in [PanMode::Fluid, PanMode::Stiff, PanMode::Free] {
+            let ctrl = HudControl::PanModeOption(mode);
+            let Some(rect) = layout.control_rect(ctrl) else {
+                continue;
+            };
+            let active = state.config.pan_mode == mode;
+            let hover = hovered == Some(ctrl);
+            let bg = if active {
+                rgba(1.0, 1.0, 1.0, 0.16 * alpha)
+            } else if hover {
+                rgba(1.0, 1.0, 1.0, 0.10 * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, 0.04 * alpha)
+            };
+            self.fill_rounded(rect, 6.0 * s, bg);
+            if active {
+                self.stroke_rounded(rect, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.28 * alpha), 1.0 * s);
+            }
+            self.draw_text(
+                mode.label(),
+                &fmts.small,
+                rect,
+                rgba(0.94, 0.95, 0.97, if active { 0.98 } else { 0.80 } * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        // 4. Divider + Warm Standby toggle row
+        let div1_y = pop.y + pad + 178.0 * s;
         unsafe {
             self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.08 * alpha));
         }
-        self.draw_line(inner_x, div_y, inner_x + inner_w, div_y, 1.0);
+        self.draw_line(inner_x, div1_y, inner_x + inner_w, div1_y, 1.0);
 
         if let Some(ws_rect) = layout.control_rect(HudControl::WarmStandbyToggle) {
             let hover = hovered == Some(HudControl::WarmStandbyToggle);
             if hover {
-                self.fill_rounded(ws_rect, 7.0 * s, rgba(1.0, 1.0, 1.0, 0.10 * alpha));
+                self.fill_rounded(ws_rect, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.10 * alpha));
             }
             self.draw_text(
                 "Warm Standby",
@@ -697,7 +776,6 @@ impl D2dOverlay {
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             );
 
-            // Monochrome pill toggle switch
             let sw_w = 34.0 * s;
             let sw_h = 18.0 * s;
             let sw_x = ws_rect.right() - sw_w - 8.0 * s;
@@ -706,37 +784,256 @@ impl D2dOverlay {
             let sw_rect = RectF::new(sw_x, sw_y, sw_w, sw_h);
             self.fill_rounded(
                 sw_rect,
-                sw_h * 0.5,
+                6.0 * s,
                 if on {
                     rgba(0.92, 0.94, 0.96, 0.90 * alpha)
                 } else {
                     rgba(1.0, 1.0, 1.0, 0.14 * alpha)
                 },
             );
-            let knob_r = 6.2 * s;
-            let knob_cx = if on {
-                sw_rect.right() - sw_h * 0.5
+            let knob_s = 12.0 * s;
+            let knob_x = if on {
+                sw_rect.right() - knob_s - 3.0 * s
             } else {
-                sw_rect.x + sw_h * 0.5
+                sw_rect.x + 3.0 * s
             };
-            let knob_cy = sw_rect.y + sw_h * 0.5;
-            unsafe {
-                self.brush.SetColor(&if on {
-                    rgba(0.06, 0.07, 0.09, 0.98 * alpha)
+            let knob_y = sw_rect.y + (sw_rect.h - knob_s) * 0.5;
+            self.fill_rounded(
+                RectF::new(knob_x, knob_y, knob_s, knob_s),
+                4.0 * s,
+                if on {
+                    rgba(0.08, 0.09, 0.11, 0.98 * alpha)
                 } else {
                     rgba(0.86, 0.88, 0.91, 0.92 * alpha)
-                });
-                self.ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: knob_cx,
-                            y: knob_cy,
-                        },
-                        radiusX: knob_r,
-                        radiusY: knob_r,
-                    },
-                    &self.brush,
+                },
+            );
+        }
+
+        // 5. Show Keybinds button
+        if let Some(kb_rect) = layout.control_rect(HudControl::ShowKeybindsButton) {
+            let hover = hovered == Some(HudControl::ShowKeybindsButton);
+            self.fill_rounded(
+                kb_rect,
+                6.0 * s,
+                rgba(1.0, 1.0, 1.0, if hover { 0.14 } else { 0.06 } * alpha),
+            );
+            self.draw_text(
+                "Show Keybinds",
+                &fmts.body,
+                RectF::new(
+                    kb_rect.x + 8.0 * s,
+                    kb_rect.y,
+                    kb_rect.w - 48.0 * s,
+                    kb_rect.h,
+                ),
+                rgba(0.92, 0.94, 0.96, 0.94 * alpha),
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            self.draw_text(
+                "F1 / ?",
+                &fmts.small,
+                RectF::new(kb_rect.x, kb_rect.y, kb_rect.w - 8.0 * s, kb_rect.h),
+                rgba(0.60, 0.63, 0.68, 0.88 * alpha),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        // 6. Footer divider + Open Source GitHub link + Version + Update Checker button
+        let div2_y = pop.y + pad + 256.0 * s;
+        unsafe {
+            self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+        }
+        self.draw_line(inner_x, div2_y, inner_x + inner_w, div2_y, 1.0);
+
+        if let Some(gh_rect) = layout.control_rect(HudControl::OpenGitHubButton) {
+            let hover = hovered == Some(HudControl::OpenGitHubButton);
+            if hover {
+                self.fill_rounded(gh_rect, 5.0 * s, rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+            }
+            self.draw_text(
+                "Vitro Open Source ↗",
+                &fmts.small,
+                RectF::new(gh_rect.x + 4.0 * s, gh_rect.y, gh_rect.w * 0.68, gh_rect.h),
+                if hover {
+                    rgba(0.98, 0.99, 1.0, 0.98 * alpha)
+                } else {
+                    rgba(0.76, 0.79, 0.84, 0.90 * alpha)
+                },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+            self.draw_text(
+                concat!("v", env!("CARGO_PKG_VERSION")),
+                &fmts.mono,
+                RectF::new(gh_rect.x, gh_rect.y, gh_rect.w - 4.0 * s, gh_rect.h),
+                rgba(0.60, 0.63, 0.68, 0.88 * alpha),
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+
+        if let Some(upd_rect) = layout.control_rect(HudControl::CheckUpdateButton) {
+            let hover = hovered == Some(HudControl::CheckUpdateButton);
+            let (label, highlight) = match &state.hud.update_status {
+                UpdateStatus::Idle => ("Check for Updates".to_string(), false),
+                UpdateStatus::Checking => ("Checking…".to_string(), false),
+                UpdateStatus::UpToDate => ("Up to date · Check again".to_string(), false),
+                UpdateStatus::Available { version, .. } => {
+                    (format!("Install Update v{version}"), true)
+                }
+                UpdateStatus::Downloading { version } => (format!("Downloading v{version}…"), true),
+                UpdateStatus::Installing { version } => (format!("Installing v{version}…"), true),
+                UpdateStatus::Failed(_) => ("Retry Update Check".to_string(), false),
+            };
+            let bg = if highlight {
+                rgba(1.0, 1.0, 1.0, if hover { 0.24 } else { 0.16 } * alpha)
+            } else {
+                rgba(1.0, 1.0, 1.0, if hover { 0.14 } else { 0.06 } * alpha)
+            };
+            self.fill_rounded(upd_rect, 6.0 * s, bg);
+            if highlight {
+                self.stroke_rounded(
+                    upd_rect,
+                    6.0 * s,
+                    rgba(1.0, 1.0, 1.0, 0.34 * alpha),
+                    1.0 * s,
                 );
+            }
+            self.draw_text(
+                &label,
+                &fmts.small,
+                upd_rect,
+                rgba(0.95, 0.96, 0.98, 0.95 * alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Centered Keybinds Cheat Sheet Modal
+    // -----------------------------------------------------------------------
+    fn draw_keybinds_modal(
+        &self,
+        modal: RectF,
+        alpha: f32,
+        layout: &HudLayout,
+        hovered: Option<HudControl>,
+    ) {
+        let s = layout.dpi_scale;
+        let pad = 14.0 * s;
+        let ix = modal.x + pad;
+        let iw = (modal.w - 2.0 * pad).max(100.0 * s);
+        let fmts = self.formats.as_ref().unwrap();
+
+        self.draw_text(
+            "KEYBOARD SHORTCUTS",
+            &fmts.small,
+            RectF::new(ix, modal.y + pad, iw - 32.0 * s, 20.0 * s),
+            rgba(0.66, 0.69, 0.75, 0.94 * alpha),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        );
+
+        if let Some(close_r) = layout.control_rect(HudControl::KeybindsCloseButton) {
+            if hovered == Some(HudControl::KeybindsCloseButton) {
+                self.fill_rounded(close_r, 6.0 * s, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+            }
+            self.draw_top_icon(
+                HudControl::CloseButton,
+                close_r,
+                rgba(0.88, 0.90, 0.94, 0.92 * alpha),
+                s,
+            );
+        }
+
+        let div_y = modal.y + pad + 26.0 * s;
+        unsafe {
+            self.brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+        }
+        self.draw_line(ix, div_y, ix + iw, div_y, 1.0);
+
+        let col_gap = 18.0 * s;
+        let col_w = (iw - col_gap) * 0.5;
+        let left_x = ix;
+        let right_x = ix + col_w + col_gap;
+        let start_y = div_y + 10.0 * s;
+
+        let left_rows: &[(&str, &str)] = &[
+            ("NAVIGATION & ZOOM", ""),
+            ("Prev / Next Image", "← / →"),
+            ("First / Last Image", "Home / End"),
+            ("Zoom In / Out", "+ / -  or Wheel"),
+            ("Fit to Window", "0"),
+            ("Toggle Fit / 1:1", "Space / Dbl-Click"),
+            ("Cycle Pan Mode", "W"),
+            ("", ""),
+            ("VIEW & FILE", ""),
+            ("Rotate 90° CW / CCW", "Ctrl+R / Ctrl+Shift+R"),
+            ("Flip Horiz / Vert", "Shift+H / Shift+V"),
+            ("Copy / Paste Image", "Ctrl+C / Ctrl+V"),
+            ("Copy File Path", "Ctrl+Shift+C"),
+            ("Save As / Export", "Ctrl+S"),
+            ("Print / Delete", "Ctrl+P / Del"),
+        ];
+
+        let right_rows: &[(&str, &str)] = &[
+            ("WINDOW & UI", ""),
+            ("UI Scale +/- / Reset", "Ctrl+Shift+ +/- / 0"),
+            ("Toggle Settings", "Ctrl+,"),
+            ("Keybinds Cheat Sheet", "F1  or  ?"),
+            ("Always on Top", "P"),
+            ("Fullscreen", "F11"),
+            ("Cycle Alpha Backdrop", "B"),
+            ("Undo File Action", "Ctrl+Z"),
+            ("", ""),
+            ("GPU INSPECTOR", ""),
+            ("Toggle Inspector", "I  or  Tab"),
+            ("Channels R/G/B/A/L", "R / G / B / A / L"),
+            ("3×3 Seamless Tile", "T"),
+            ("Mipmap Level", "[ / ]"),
+            ("EV / Gamma Adjust", "Alt+↑↓ / Alt+←→"),
+        ];
+
+        let row_h = 19.5 * s;
+        for (col_x, rows) in [(left_x, left_rows), (right_x, right_rows)] {
+            for (idx, &(label, key)) in rows.iter().enumerate() {
+                if label.is_empty() {
+                    continue;
+                }
+                let ry = start_y + (idx as f32) * row_h;
+                if ry + row_h > modal.bottom() - 8.0 * s {
+                    break;
+                }
+                if key.is_empty() {
+                    self.draw_text(
+                        label,
+                        &fmts.small,
+                        RectF::new(col_x, ry, col_w, row_h),
+                        rgba(0.60, 0.63, 0.68, 0.90 * alpha),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    );
+                } else {
+                    self.draw_text(
+                        label,
+                        &fmts.small,
+                        RectF::new(col_x, ry, col_w * 0.50, row_h),
+                        rgba(0.90, 0.92, 0.95, 0.92 * alpha),
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    );
+                    self.draw_text(
+                        key,
+                        &fmts.mono,
+                        RectF::new(col_x + col_w * 0.44, ry, col_w * 0.56, row_h),
+                        rgba(0.76, 0.79, 0.85, 0.92 * alpha),
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    );
+                }
             }
         }
     }
@@ -1047,71 +1344,64 @@ impl D2dOverlay {
     }
 
     // -----------------------------------------------------------------------
-    // Left / Right Hover Edge Arrows on Canvas
+    // Left / Right Hover Edge Arrows on Canvas (mathematically centered vector chevrons)
     // -----------------------------------------------------------------------
     fn draw_edge_arrows(&self, layout: &HudLayout, hovered: Option<HudControl>) {
         let alpha = layout.arrow_opacity;
         if alpha <= 0.01 {
             return;
         }
-        let fmts = self.formats.as_ref().unwrap();
-        for (opt_rect, ctrl, glyph) in [
-            (layout.left_arrow, HudControl::PrevImage, "‹"),
-            (layout.right_arrow, HudControl::NextImage, "›"),
+        let s = layout.dpi_scale;
+        let stroke = (1.6 * s).max(1.25);
+        for (opt_rect, ctrl, is_left) in [
+            (layout.left_arrow, HudControl::PrevImage, true),
+            (layout.right_arrow, HudControl::NextImage, false),
         ] {
             if let Some(rect) = opt_rect {
                 let is_hover = hovered == Some(ctrl);
                 if is_hover {
-                    self.fill_rounded(rect, rect.w * 0.5, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
+                    self.fill_rounded(rect, 8.0 * s, rgba(1.0, 1.0, 1.0, 0.14 * alpha));
                 }
-                self.draw_text(
-                    glyph,
-                    &fmts.title,
-                    rect,
-                    rgba(0.96, 0.98, 1.0, if is_hover { 1.0 } else { 0.84 } * alpha),
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                );
+                let col = rgba(0.95, 0.96, 0.98, if is_hover { 1.0 } else { 0.84 } * alpha);
+                unsafe {
+                    self.brush.SetColor(&col);
+                }
+                let cx = rect.x + rect.w * 0.5;
+                let cy = rect.y + rect.h * 0.5;
+                let dx = 3.2 * s;
+                let dy = 5.5 * s;
+                if is_left {
+                    self.draw_line(cx + dx * 0.7, cy - dy, cx - dx, cy, stroke);
+                    self.draw_line(cx - dx, cy, cx + dx * 0.7, cy + dy, stroke);
+                } else {
+                    self.draw_line(cx - dx * 0.7, cy - dy, cx + dx, cy, stroke);
+                    self.draw_line(cx + dx, cy, cx - dx * 0.7, cy + dy, stroke);
+                }
             }
         }
     }
 
     // -----------------------------------------------------------------------
-    // Floating Glass Toast Notification
+    // Compact Squarish Glass Toast Notification (no colored dot)
     // -----------------------------------------------------------------------
     fn draw_toast(&self, pill: RectF, alpha: f32, kind: ToastKind, text: &str, s: f32) {
         let fmts = self.formats.as_ref().unwrap();
-        let dot_col = match kind {
-            ToastKind::Info => rgba(0.42, 0.82, 1.0, 0.96 * alpha),
-            ToastKind::Success => rgba(0.34, 0.88, 0.56, 0.96 * alpha),
-            ToastKind::Warning => rgba(0.98, 0.78, 0.30, 0.96 * alpha),
-            ToastKind::Error => rgba(0.98, 0.38, 0.44, 0.96 * alpha),
+        let text_col = match kind {
+            ToastKind::Error => rgba(1.0, 0.76, 0.78, 0.96 * alpha),
+            _ => rgba(0.94, 0.95, 0.97, 0.96 * alpha),
         };
-        unsafe {
-            self.brush.SetColor(&dot_col);
-            let dot = D2D1_ELLIPSE {
-                point: D2D_POINT_2F {
-                    x: pill.x + 15.0 * s,
-                    y: pill.y + pill.h * 0.5,
-                },
-                radiusX: 4.0 * s,
-                radiusY: 4.0 * s,
-            };
-            self.ctx.FillEllipse(&dot, &self.brush);
-        }
-
         let text_rect = RectF::new(
-            pill.x + 26.0 * s,
+            pill.x + 8.0 * s,
             pill.y,
-            (pill.w - 38.0 * s).max(10.0),
+            (pill.w - 16.0 * s).max(10.0),
             pill.h,
         );
         self.draw_text(
             text,
-            &fmts.body,
+            &fmts.small,
             text_rect,
-            rgba(0.96, 0.98, 1.0, 0.96 * alpha),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
+            text_col,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         );
     }

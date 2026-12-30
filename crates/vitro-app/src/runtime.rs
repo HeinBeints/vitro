@@ -15,8 +15,8 @@ use std::time::SystemTime;
 
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use vitro_core::{
-    AppCommand, AppEvent, DecodePriority, DecodedImage, ImageSourceFormat, ToastKind, Viewport,
-    VitroConfig, WindowBackdrop, WindowMode,
+    AppCommand, AppEvent, DecodePriority, DecodedImage, ImageSourceFormat, ToastKind, UpdateStatus,
+    Viewport, VitroConfig, WindowBackdrop, WindowMode,
 };
 use vitro_decode::{
     export_jpeg, export_png, export_webp, transform_decoded_view, DecodePool, DecodePoolEvent,
@@ -25,11 +25,12 @@ use vitro_decode::{
 use vitro_gfx::{D3D11Renderer, HudLayout, RendererBackend, RendererConfig, VitroRenderer};
 use vitro_trace::{mark_phase, record_frame_us, startup_report, FrameTimer, StartupPhase};
 use vitro_win32::{
-    copy_decoded_image, copy_file_to_clipboard_hdrop, copy_text, default_pipe_name,
-    enable_per_monitor_dpi_v2, paste_image, pick_save_as_path, print_file, register_current_exe,
-    set_as_desktop_wallpaper, show_in_folder, try_send_open_request, ActiveFileWatcher,
-    ClipboardContent, ExportFormat, IpcOpenRequest, IpcServer, MouseButton, VitroWindow,
-    WaitOutcome, WindowConfig, WindowEvent, WindowWaker,
+    check_for_update, copy_decoded_image, copy_file_to_clipboard_hdrop, copy_text,
+    default_pipe_name, download_and_install_update, enable_per_monitor_dpi_v2, open_url,
+    paste_image, pick_save_as_path, print_file, register_current_exe, set_as_desktop_wallpaper,
+    show_in_folder, try_send_open_request, ActiveFileWatcher, ClipboardContent, ExportFormat,
+    IpcOpenRequest, IpcServer, MouseButton, VitroWindow, WaitOutcome, WindowConfig, WindowEvent,
+    WindowWaker, GITHUB_REPO_URL,
 };
 
 use crate::cli::CliArgs;
@@ -348,6 +349,26 @@ fn hydrate_and_run_loop(
     if !is_daemon {
         let _ = renderer.render_frame(&controller.state);
         *shared_layout.borrow_mut() = renderer.hud_layout().clone();
+
+        // Automatic silent background update check (never blocks startup or UI)
+        if controller.state.config.auto_check_updates {
+            let tx = event_tx.clone();
+            let wake = waker;
+            let _ = thread::Builder::new()
+                .name("vitro-auto-update".into())
+                .spawn(move || {
+                    if let Ok(Some(upd)) = check_for_update(env!("CARGO_PKG_VERSION")) {
+                        let _ = tx.send(AppEvent::UpdateStatusChanged {
+                            status: UpdateStatus::Available {
+                                version: upd.version,
+                                download_url: upd.download_url,
+                            },
+                            silent: true,
+                        });
+                        wake.wake();
+                    }
+                });
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -485,6 +506,11 @@ fn hydrate_and_run_loop(
                         controller.state.camera.end_drag(controller.state.viewport);
                         window.set_cursor(vitro_win32::CursorShape::Arrow);
                     }
+                    if let Some(committed) = controller.state.hud.ui_scale_preview.take() {
+                        controller.state.config.ui_scale = committed;
+                        let _ = controller.state.config.save_to_default_path();
+                        needs_redraw = true;
+                    }
                     active_slider = None;
                 }
                 WindowEvent::MouseButton {
@@ -532,6 +558,9 @@ fn hydrate_and_run_loop(
                                 if controller.state.hud.settings_open {
                                     controller.state.hud.settings_open = false;
                                 }
+                                if controller.state.hud.keybinds_open {
+                                    controller.state.hud.keybinds_open = false;
+                                }
                                 if controller.state.hud.context_menu_open {
                                     controller.state.hud.context_menu_open = false;
                                 }
@@ -548,14 +577,10 @@ fn hydrate_and_run_loop(
                                 window.set_cursor(vitro_win32::CursorShape::Arrow);
                                 needs_redraw = true;
                             }
-                            if active_slider == Some(ActiveSlider::UiScale) {
-                                if let Some(committed) =
-                                    controller.state.hud.ui_scale_preview.take()
-                                {
-                                    controller.state.config.ui_scale = committed;
-                                    let _ = controller.state.config.save_to_default_path();
-                                    needs_redraw = true;
-                                }
+                            if let Some(committed) = controller.state.hud.ui_scale_preview.take() {
+                                controller.state.config.ui_scale = committed;
+                                let _ = controller.state.config.save_to_default_path();
+                                needs_redraw = true;
                             }
                             active_slider = None;
                         }
@@ -1213,6 +1238,61 @@ fn execute_commands(
                         .hud
                         .show_toast("Warm Standby disabled", ToastKind::Info);
                 }
+            }
+            AppCommand::SetUiTheme(_) | AppCommand::SetPanMode(_) => {}
+            AppCommand::OpenGitHubRepo => {
+                if let Err(e) = open_url(window.raw_handle().0, GITHUB_REPO_URL) {
+                    controller
+                        .state
+                        .hud
+                        .show_toast(format!("Failed to open browser: {e}"), ToastKind::Error);
+                }
+            }
+            AppCommand::CheckForUpdates { silent } => {
+                controller.state.hud.update_status = UpdateStatus::Checking;
+                let tx = event_tx.clone();
+                let wake = waker;
+                let _ = thread::Builder::new()
+                    .name("vitro-update-check".into())
+                    .spawn(move || {
+                        let status = match check_for_update(env!("CARGO_PKG_VERSION")) {
+                            Ok(Some(upd)) => UpdateStatus::Available {
+                                version: upd.version,
+                                download_url: upd.download_url,
+                            },
+                            Ok(None) => UpdateStatus::UpToDate,
+                            Err(e) => UpdateStatus::Failed(e.to_string()),
+                        };
+                        let _ = tx.send(AppEvent::UpdateStatusChanged { status, silent });
+                        wake.wake();
+                    });
+            }
+            AppCommand::InstallUpdate {
+                version,
+                download_url,
+            } => {
+                controller.state.hud.update_status = UpdateStatus::Downloading {
+                    version: version.clone(),
+                };
+                controller
+                    .state
+                    .hud
+                    .show_toast(format!("Downloading v{version}…"), ToastKind::Info);
+                let tx = event_tx.clone();
+                let wake = waker;
+                let _ = thread::Builder::new()
+                    .name("vitro-update-install".into())
+                    .spawn(move || {
+                        let status = match download_and_install_update(&version, &download_url) {
+                            Ok(()) => UpdateStatus::Installing { version },
+                            Err(e) => UpdateStatus::Failed(e.to_string()),
+                        };
+                        let _ = tx.send(AppEvent::UpdateStatusChanged {
+                            status,
+                            silent: false,
+                        });
+                        wake.wake();
+                    });
             }
             AppCommand::PrintActiveFile => {
                 if let Some(path) = controller

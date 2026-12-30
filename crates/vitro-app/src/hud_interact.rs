@@ -1,7 +1,7 @@
 //! Interactive HUD button clicks, EV/Gamma slider dragging, cursor shape mapping,
 //! and Win32 `WM_NCHITTEST` region resolution connecting `vitro-gfx` and `vitro-win32`.
 
-use vitro_core::{AppCommand, ChannelMode, InspectorState, ToastKind};
+use vitro_core::{AppCommand, ChannelMode, InspectorState, ToastKind, UpdateStatus};
 use vitro_gfx::{HudControl, HudHit, HudLayout};
 use vitro_win32::{CursorShape, HitTestRegion};
 
@@ -54,6 +54,7 @@ pub fn cursor_for_hud_control(control: Option<HudControl>, dragging_canvas: bool
             HudControl::TopBarBackground
             | HudControl::ActionPillBackground
             | HudControl::SettingsPopoverBackground
+            | HudControl::KeybindsModalBackground
             | HudControl::ContextMenuBackground
             | HudControl::BottomBarBackground
             | HudControl::InspectorDrawerBackground,
@@ -141,11 +142,13 @@ pub fn handle_hud_click(
         HudControl::TopBarBackground => (Vec::new(), None, HudWindowEffect::StartSystemMove),
         HudControl::ActionPillBackground
         | HudControl::SettingsPopoverBackground
+        | HudControl::KeybindsModalBackground
         | HudControl::ContextMenuBackground
         | HudControl::BottomBarBackground
         | HudControl::InspectorDrawerBackground => (Vec::new(), None, HudWindowEffect::None),
         HudControl::SettingsButton => {
             controller.state.hud.context_menu_open = false;
+            controller.state.hud.keybinds_open = false;
             controller.state.hud.settings_open = !controller.state.hud.settings_open;
             (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
         }
@@ -154,13 +157,44 @@ pub fn handle_hud_click(
             (cmds, Some(ActiveSlider::UiScale), HudWindowEffect::None)
         }
         HudControl::ResetUiScale => {
+            controller.state.hud.ui_scale_preview = None;
             controller.state.config.ui_scale = 1.0;
             let _ = controller.state.config.save_to_default_path();
             controller
                 .state
                 .hud
-                .show_toast("UI Scale reset to 100%", ToastKind::Info);
+                .show_toast("UI Scale 100%", ToastKind::Info);
             (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
+        HudControl::ThemeOption(theme) => {
+            controller.state.config.theme = theme;
+            let _ = controller.state.config.save_to_default_path();
+            controller
+                .state
+                .hud
+                .show_toast(format!("Theme: {}", theme.label()), ToastKind::Info);
+            (
+                vec![AppCommand::SetUiTheme(theme), AppCommand::RequestRedraw],
+                None,
+                HudWindowEffect::None,
+            )
+        }
+        HudControl::PanModeOption(mode) => {
+            controller.state.config.pan_mode = mode;
+            controller
+                .state
+                .camera
+                .set_pan_mode(mode, controller.state.viewport);
+            let _ = controller.state.config.save_to_default_path();
+            controller
+                .state
+                .hud
+                .show_toast(format!("Panning: {}", mode.label()), ToastKind::Info);
+            (
+                vec![AppCommand::SetPanMode(mode), AppCommand::RequestRedraw],
+                None,
+                HudWindowEffect::None,
+            )
         }
         HudControl::WarmStandbyToggle => {
             let next = !controller.state.config.warm_standby;
@@ -168,6 +202,40 @@ pub fn handle_hud_click(
             let _ = controller.state.config.save_to_default_path();
             (
                 vec![AppCommand::SetWarmStandby(next), AppCommand::RequestRedraw],
+                None,
+                HudWindowEffect::None,
+            )
+        }
+        HudControl::ShowKeybindsButton => {
+            controller.state.hud.settings_open = false;
+            controller.state.hud.keybinds_open = true;
+            (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
+        HudControl::KeybindsCloseButton => {
+            controller.state.hud.keybinds_open = false;
+            (vec![AppCommand::RequestRedraw], None, HudWindowEffect::None)
+        }
+        HudControl::OpenGitHubButton => (
+            vec![AppCommand::OpenGitHubRepo],
+            None,
+            HudWindowEffect::None,
+        ),
+        HudControl::CheckUpdateButton => {
+            let cmd = match &controller.state.hud.update_status {
+                UpdateStatus::Available {
+                    version,
+                    download_url,
+                } => AppCommand::InstallUpdate {
+                    version: version.clone(),
+                    download_url: download_url.clone(),
+                },
+                UpdateStatus::Checking
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Installing { .. } => AppCommand::RequestRedraw,
+                _ => AppCommand::CheckForUpdates { silent: false },
+            };
+            (
+                vec![cmd, AppCommand::RequestRedraw],
                 None,
                 HudWindowEffect::None,
             )

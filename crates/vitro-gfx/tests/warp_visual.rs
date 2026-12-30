@@ -122,8 +122,8 @@ fn phase0_lazy_isolation_and_sdr_scaling() {
     );
 
     let frame = renderer.readback_rgba8().expect("readback");
-    // Outside 128x128 centered image -> default Antigravity dark charcoal backdrop (#141518)
-    assert_eq!(pixel_at(&frame, 256, 8, 8), [20, 21, 24, 255]);
+    // Outside 128x128 centered image -> default Discord Dark graphite backdrop (#1E1F22)
+    assert_eq!(pixel_at(&frame, 256, 8, 8), [30, 31, 34, 255]);
     // Inside image -> exact sRGB roundtrip
     let center = pixel_at(&frame, 256, 128, 128);
     assert!((center[0] as i32 - 200).abs() <= 2, "center={center:?}");
@@ -865,6 +865,80 @@ fn glass_hud_showcase_layout_and_visual_check() {
 }
 
 #[test]
+fn discord_theme_settings_and_keybinds_visual_check() {
+    let (w, h) = (1280u32, 720u32);
+    let mut renderer = D3D11Renderer::new_warp_offscreen(w, h, false).expect("WARP init");
+    renderer.init_phase1_hud().expect("Phase 1 HUD");
+
+    // Centered 640x480 vibrant sample image so Discord Dark canvas margins are visible around it
+    let (iw, ih) = (640u32, 480u32);
+    let mut px = Vec::with_capacity((iw * ih * 4) as usize);
+    for y in 0..ih {
+        for x in 0..iw {
+            let u = x as f32 / iw as f32;
+            let v = y as f32 / ih as f32;
+            let r = (36.0 + 185.0 * u * (1.0 - 0.3 * v)) as u8;
+            let g = (48.0 + 150.0 * (1.0 - u) * v) as u8;
+            let b = (92.0 + 145.0 * (1.0 - v)) as u8;
+            px.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    let mut img = DecodedImage::from_rgba8(iw, ih, px, ImageSourceFormat::Png, false);
+    img.file_size_bytes = 2_450_000;
+    img.source_path = Some(PathBuf::from("C:\\Photos\\Triantafyllia.png"));
+
+    let mut state = AppState::new(
+        VitroConfig::default(),
+        Viewport::new(w as f32, h as f32),
+        96,
+    );
+    state.folder.set_entries(
+        (0..5)
+            .map(|i| PathBuf::from(format!("img_{i}.png")))
+            .collect(),
+        Some(3),
+    );
+    state.on_image_loaded(&img, true);
+    state.hud.visible = true;
+    state.hud.opacity = 1.0;
+    state.hud.settings_open = true;
+    state.hud.settings_anim = 1.0;
+    state.hud.show_toast("Unpinned", ToastKind::Info);
+    if let Some(t) = &mut state.hud.active_toast {
+        t.opacity = 1.0;
+    }
+
+    renderer.upload_image(&img).expect("upload");
+    renderer
+        .render_frame(&state)
+        .expect("render settings preview");
+
+    let layout = renderer.hud_layout();
+    assert!(layout.settings_popover.is_some());
+    assert!(layout.left_arrow.is_some());
+    assert!(layout.toast_pill.is_some());
+
+    if let Ok(raw_path) = std::env::var("VITRO_SAVE_SETTINGS_PREVIEW_RAW") {
+        let frame = renderer.readback_rgba8().expect("readback");
+        std::fs::write(&raw_path, &frame).expect("write settings preview raw");
+    }
+
+    // Also verify Keybinds modal renders cleanly without panicking
+    state.hud.settings_open = false;
+    state.hud.settings_anim = 0.0;
+    state.hud.keybinds_open = true;
+    state.hud.keybinds_anim = 1.0;
+    renderer
+        .render_frame(&state)
+        .expect("render keybinds modal");
+    assert!(renderer.hud_layout().keybinds_modal.is_some());
+    if let Ok(raw_path) = std::env::var("VITRO_SAVE_KEYBINDS_PREVIEW_RAW") {
+        let frame = renderer.readback_rgba8().expect("readback");
+        std::fs::write(&raw_path, &frame).expect("write keybinds preview raw");
+    }
+}
+
+#[test]
 fn upload_image_strided_pitch_validation_and_padded_render() {
     let mut renderer = D3D11Renderer::new_warp_offscreen(32, 32, false).expect("WARP init");
 
@@ -939,7 +1013,7 @@ fn clear_image_drops_vram_and_renders_blank_canvas() {
     let after = pixel_at(&renderer.readback_rgba8().unwrap(), 64, 32, 32);
     assert_eq!(
         after,
-        [20, 21, 24, 255],
-        "cleared canvas must render clean dark charcoal backdrop"
+        [30, 31, 34, 255],
+        "cleared canvas must render clean Discord Dark graphite backdrop"
     );
 }

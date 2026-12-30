@@ -51,6 +51,40 @@ pub struct SaveDialogSelection {
     pub format: ExportFormat,
 }
 
+/// Opens an `https://` URL in the user's default web browser via `ShellExecuteW`.
+pub fn open_url(hwnd: isize, url: &str) -> Result<(), Win32Error> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(Win32Error::Api("Refused non-HTTP(S) URL".into()));
+    }
+    #[cfg(windows)]
+    {
+        let verb = str_to_wide_null("open");
+        let target = str_to_wide_null(url);
+        let res = unsafe {
+            ShellExecuteW(
+                HWND(hwnd as *mut core::ffi::c_void),
+                PCWSTR::from_raw(verb.as_ptr()),
+                PCWSTR::from_raw(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Err(Win32Error::Api(format!(
+                "ShellExecuteW('open') failed with code {}",
+                res.0 as isize
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, url);
+        Ok(())
+    }
+}
+
 /// Launches Windows' native Print Pictures wizard for `path`.
 pub fn print_file(hwnd: isize, path: &Path) -> Result<(), Win32Error> {
     #[cfg(windows)]

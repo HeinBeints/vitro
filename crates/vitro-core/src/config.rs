@@ -42,6 +42,57 @@ pub enum WindowMode {
     Reuse,
 }
 
+/// Visual color theme for Vitro's canvas and frosted glass chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    /// Warm neutral graphite inspired by Discord Dark (default).
+    #[default]
+    Discord,
+    /// Deep near-black high-contrast monochrome theme.
+    Onyx,
+}
+
+impl UiTheme {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Discord => "Discord",
+            Self::Onyx => "Onyx",
+        }
+    }
+}
+
+/// Camera panning and zoom physics behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanMode {
+    /// Critically-damped spring physics with smooth glide and gentle edge bounce.
+    #[default]
+    Fluid,
+    /// Instant linear 1:1 Windows Photos-style panning strictly locked inside image bounds.
+    Stiff,
+    /// Unrestricted panning even when zoomed out (clamped only so the image never leaves screen).
+    Free,
+}
+
+impl PanMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fluid => "Fluid",
+            Self::Stiff => "Stiff",
+            Self::Free => "Free",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Fluid => Self::Stiff,
+            Self::Stiff => Self::Free,
+            Self::Free => Self::Fluid,
+        }
+    }
+}
+
 /// Action performed by 1-key culling shortcuts (`1`–`5`, `F`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -163,6 +214,12 @@ pub struct VitroConfig {
     pub hud_auto_hide_sec: f32,
     /// User UI scale multiplier (`0.75..=1.75`, default `1.0` applied on top of DPI/resolution scaling).
     pub ui_scale: f32,
+    /// Visual color theme (`discord` | `onyx`).
+    pub theme: UiTheme,
+    /// Camera panning physics behavior (`fluid` | `stiff` | `free`).
+    pub pan_mode: PanMode,
+    /// Automatically check GitHub Releases for newer versions on startup (Phase 1 background).
+    pub auto_check_updates: bool,
     /// Automatically slide open the Option 2 Inspector for `.exr`/`.hdr`/`.dds`/`.ktx2`/`.tga`.
     pub auto_open_inspector_for_pro_formats: bool,
     /// Which cull slot key (`1..=5`) the `F` (Flag/Pick) shortcut triggers.
@@ -185,6 +242,9 @@ impl Default for VitroConfig {
             cache_mb: 512,
             hud_auto_hide_sec: 2.0,
             ui_scale: 1.0,
+            theme: UiTheme::Discord,
+            pan_mode: PanMode::Fluid,
+            auto_check_updates: true,
             auto_open_inspector_for_pro_formats: true,
             flag_slot: 1,
             cull_slots: default_cull_slots(),

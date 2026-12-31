@@ -1,7 +1,8 @@
 //! Non-blocking background thumbnail generator for Vitro's toggleable bottom Filmstrip.
 //!
-//! Strictly Phase 1 / on-demand (zero Phase 0 startup cost). Decodes requested image paths
-//! via `HybridDecoder` and box-downsamples them into crisp 96×64 RGBA8 thumbnails.
+//! Strictly Phase 1 / on-demand (zero Phase 0 startup cost and lazy thread spawn on first open).
+//! Prefers zero-overhead EXIF embedded JPEG previews (`extract_fast_preview`, ~100 KB RAM) before
+//! falling back to `HybridDecoder`, and preempts stale batches immediately during fast scrolling.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -10,50 +11,87 @@ use std::thread;
 
 use crossbeam_channel::{unbounded, Sender};
 use vitro_core::{AppEvent, DecodedImage, FilmstripThumb, PixelFormat};
-use vitro_decode::{HybridDecoder, ImageDecoder};
+use vitro_decode::{extract_fast_preview, HybridDecoder, ImageDecoder};
 use vitro_win32::WindowWaker;
 
 const THUMB_W: u32 = 96;
 const THUMB_H: u32 = 64;
 
 pub struct ThumbWorker {
-    tx: Sender<Vec<PathBuf>>,
+    tx: Option<Sender<Vec<PathBuf>>>,
+    event_tx: Sender<AppEvent>,
+    waker: WindowWaker,
     requested: HashSet<PathBuf>,
 }
 
 impl ThumbWorker {
+    /// Creates a lazy handle; the worker thread is only spawned when the Filmstrip actually
+    /// requests its first thumbnail batch.
     pub fn spawn(event_tx: Sender<AppEvent>, waker: WindowWaker) -> Self {
-        let (tx, rx) = unbounded::<Vec<PathBuf>>();
-        let _ = thread::Builder::new()
-            .name("vitro-thumbs".into())
-            .spawn(move || {
-                let decoder = HybridDecoder::new();
-                let mut done: HashSet<PathBuf> = HashSet::new();
-                while let Ok(mut batch) = rx.recv() {
-                    // Coalesce queued batches so fast scrolling prioritizes the latest visible window.
-                    while let Ok(newer) = rx.try_recv() {
-                        batch = newer;
-                    }
-                    for path in batch {
-                        if !done.insert(path.clone()) {
-                            continue;
+        Self {
+            tx: None,
+            event_tx,
+            waker,
+            requested: HashSet::new(),
+        }
+    }
+
+    fn ensure_started(&mut self) -> &Sender<Vec<PathBuf>> {
+        if self.tx.is_none() {
+            let (tx, rx) = unbounded::<Vec<PathBuf>>();
+            let event_tx = self.event_tx.clone();
+            let waker = self.waker;
+            let _ = thread::Builder::new()
+                .name("vitro-thumbs".into())
+                .spawn(move || {
+                    let decoder = HybridDecoder::new();
+                    while let Ok(mut batch) = rx.recv() {
+                        // Coalesce queued batches so fast scrolling prioritizes the latest visible window.
+                        while let Ok(newer) = rx.try_recv() {
+                            batch = newer;
                         }
-                        if let Ok(img) = decoder.decode_file(&path, false) {
-                            if let Some(thumb) = make_thumbnail(&img) {
-                                let _ = event_tx.send(AppEvent::ThumbnailReady {
-                                    path,
-                                    thumb: Arc::new(thumb),
-                                });
-                                waker.wake();
+                        let mut idx = 0usize;
+                        while idx < batch.len() {
+                            // Preempt immediately if a newer visible window arrived mid-batch.
+                            if let Ok(mut newer) = rx.try_recv() {
+                                while let Ok(even_newer) = rx.try_recv() {
+                                    newer = even_newer;
+                                }
+                                batch = newer;
+                                idx = 0;
+                                continue;
+                            }
+                            let path = batch[idx].clone();
+                            idx += 1;
+
+                            // Prefer tiny EXIF JPEG preview (~100 KB RAM) over full 24-50 MP decode!
+                            let decoded = extract_fast_preview(&path)
+                                .or_else(|| decoder.decode_file(&path, false).ok());
+                            if let Some(img) = decoded {
+                                if let Some(thumb) = make_thumbnail(&img) {
+                                    let _ = event_tx.send(AppEvent::ThumbnailReady {
+                                        path,
+                                        thumb: Arc::new(thumb),
+                                    });
+                                    waker.wake();
+                                }
                             }
                         }
                     }
-                }
-            });
+                });
+            self.tx = Some(tx);
+        }
+        self.tx.as_ref().expect("thumb worker started")
+    }
 
-        Self {
-            tx,
-            requested: HashSet::new(),
+    /// Synchronizes requested tracking with the live `filmstrip_thumbs` cache so evicted entries
+    /// can be regenerated cleanly if the user scrolls back to them.
+    pub fn prune_requested(
+        &mut self,
+        still_cached: &std::collections::HashMap<PathBuf, Arc<FilmstripThumb>>,
+    ) {
+        if self.requested.len() > 128 {
+            self.requested.retain(|p| still_cached.contains_key(p));
         }
     }
 
@@ -64,7 +102,8 @@ impl ThumbWorker {
             .filter(|p| self.requested.insert(p.clone()))
             .collect();
         if !fresh.is_empty() {
-            let _ = self.tx.send(fresh);
+            let tx = self.ensure_started();
+            let _ = tx.send(fresh);
         }
     }
 }
@@ -76,7 +115,7 @@ pub fn make_thumbnail(img: &DecodedImage) -> Option<FilmstripThumb> {
     let sh = img.height.max(1);
     let row_pitch = mip0.row_pitch as usize;
 
-    // Support RGBA8 / BGRA8 directly; for other formats (e.g. HDR/BCn) sample via sample_pixel_rgba8.
+    // Support RGBA8 / BGRA8 directly; for other formats (e.g. HDR/BCn) sample via sample_pixel.
     let is_rgba8 = matches!(
         img.format,
         PixelFormat::Rgba8UnormSrgb | PixelFormat::Rgba8Unorm

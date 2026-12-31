@@ -139,11 +139,16 @@ impl ImagePass {
 
     /// Uploads a decoded image (`RGBA8`, `BGRA8`, `RGBA16F`, or direct `BC1`–`BC7` mip chain)
     /// straight into D3D11 VRAM without CPU decompression.
+    ///
+    /// Reuses the existing `ID3D11Texture2D` in-place via `UpdateSubresource` whenever dimensions,
+    /// mip count, and format match (eliminating WDDM texture-pool commit growth). Returns `Ok(true)`
+    /// if a previous texture was replaced by a new allocation.
     pub fn upload_image(
         &mut self,
         device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
         image: &DecodedImage,
-    ) -> Result<(), GfxError> {
+    ) -> Result<bool, GfxError> {
         let _span = vitro_trace::span("gfx", "ImagePass::upload_image");
 
         if image.width == 0 || image.height == 0 || image.mips.is_empty() {
@@ -165,16 +170,50 @@ impl ImagePass {
         let dxgi_fmt = pixel_format_to_dxgi(image.format);
         let mip_count = image.mips.len() as u32;
 
+        let mut pitches = Vec::with_capacity(image.mips.len());
         let mut subresources = Vec::with_capacity(image.mips.len());
         for (idx, mip) in image.mips.iter().enumerate() {
             let pitch =
                 validate_mip_subresource(image.format, image.width, image.height, idx, mip)?;
+            pitches.push(pitch);
             subresources.push(D3D11_SUBRESOURCE_DATA {
                 pSysMem: mip.data.as_ptr() as *const _,
                 SysMemPitch: pitch,
                 SysMemSlicePitch: 0,
             });
         }
+
+        // Hardware _SRGB textures decode to linear automatically on SampleLevel/Load;
+        // HDR float formats (RGBA16F / BC6H) are natively linear.
+        let srv_is_linear = image.format.is_srgb() || image.format.is_hdr();
+        let is_hdr = image.format.is_hdr() || image.color_space.is_hdr;
+
+        // Fast zero-allocation in-place GPU upload when dimensions, mip count, and format match!
+        if let Some(existing) = &mut self.active_image {
+            if existing.width == image.width
+                && existing.height == image.height
+                && existing.mip_count == mip_count
+                && existing.format == image.format
+            {
+                for (idx, (mip, &pitch)) in image.mips.iter().zip(pitches.iter()).enumerate() {
+                    unsafe {
+                        context.UpdateSubresource(
+                            &existing.texture,
+                            idx as u32,
+                            None,
+                            mip.data.as_ptr() as *const _,
+                            pitch,
+                            0,
+                        );
+                    }
+                }
+                existing.srv_is_linear = srv_is_linear;
+                existing.is_hdr = is_hdr;
+                return Ok(false);
+            }
+        }
+
+        let had_previous = self.active_image.is_some();
 
         let desc = D3D11_TEXTURE2D_DESC {
             Width: image.width,
@@ -228,11 +267,6 @@ impl ImagePass {
             GfxError::TextureUpload("CreateShaderResourceView returned null".into())
         })?;
 
-        // Hardware _SRGB textures decode to linear automatically on SampleLevel/Load;
-        // HDR float formats (RGBA16F / BC6H) are natively linear.
-        let srv_is_linear = image.format.is_srgb() || image.format.is_hdr();
-        let is_hdr = image.format.is_hdr() || image.color_space.is_hdr;
-
         self.active_image = Some(GpuImage {
             texture,
             srv,
@@ -244,7 +278,7 @@ impl ImagePass {
             is_hdr,
         });
 
-        Ok(())
+        Ok(had_previous)
     }
 
     /// Fast in-place GPU texture update for animated GIF/WebP frames (zero texture reallocation
@@ -305,7 +339,7 @@ impl ImagePass {
             vitro_core::ImageSourceFormat::Gif,
             true,
         );
-        self.upload_image(device, &img)
+        self.upload_image(device, context, &img).map(|_| ())
     }
 
     /// Renders the active image quad onto `rtv` (cleared to transparent `[0,0,0,0]` first

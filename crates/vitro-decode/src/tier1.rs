@@ -107,7 +107,7 @@ fn decode_png_8bit_zune(bytes: &[u8], meta: &PngChunkMeta) -> Result<DecodedImag
     };
 
     let rgba = convert_zune_u8_to_rgba(raw_u8, cs, w_usize, h_usize)?;
-    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+    let has_alpha = cs.has_alpha() && rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
 
     let mut img = DecodedImage::from_rgba8(
         w_usize as u32,
@@ -140,7 +140,10 @@ fn decode_png_8bit_fallback(
     let w = info.width as usize;
     let h = info.height as usize;
     let rgba = expand_png_u8_to_rgba(&buf, info.color_type, w, h)?;
-    let has_alpha = rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+    let has_alpha = matches!(
+        info.color_type,
+        png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
+    ) && rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
 
     let mut img = DecodedImage::from_rgba8(
         info.width,

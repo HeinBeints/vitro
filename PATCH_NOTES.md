@@ -18,6 +18,34 @@ Chronological log (newest first) of every patch, commit, and edit made to **Vitr
 
 ## v0.2.0 (Active Development — Merged to `main`)
 
+### 2026-12-31 — `perf(v0.2.0): slash fast-scroll RAM spikes, fix dropped rapid clicks & remove navigation lag` (`HeinBeints`)
+- **Edits:**
+  - **Zero-copy `Arc<DecodedImage>` pipeline:** Switched `DecodePoolEvent::ImageDecoded`, `AppEvent::ImageDecoded`, and `AppController::current_image` from owned `Box<DecodedImage>` / deep-cloned pixel buffers to shared `Arc<DecodedImage>`, eliminating 30–100 MB main-thread/worker `memcpy` stalls and halving active image RAM.
+  - **Strict sliding-window cache & concurrency caps (`DecodePool`):** Lowered default cache budget from `512 MiB` to `128 MiB` (`sanitize` clamp `16..=2048`), tightened `AppController::prefetch_window` from `5` to `2` (`DEFAULT_PREFETCH_WINDOW = 3`), immediately pruned out-of-window entries (dropping evicted buffers outside the cache mutex), stopped pinning single oversized images exceeding the budget, capped workers to `(num_cpus / 2).clamp(2, 4)` with `MAX_CONCURRENT_IMMEDIATE = 2` and `MAX_CONCURRENT_PREFETCH = 1` (pausing prefetches while any immediate decode is active), and coalesced in-flight `Prefetch` + `Immediate` requests for the same path.
+  - **D3D11/WDDM GPU texture reuse & commit trimming:** Reused the existing `ID3D11Texture2D` in-place via `UpdateSubresource` when `(width, height, mip_count, format)` match, and flushed + invoked `IDXGIDevice3::Trim()` on texture reallocation, `clear_image()`, and idle transitions — eliminating ~500 MB of WDDM driver texture-pool Private Bytes bloat during rapid 4K scrolling.
+  - **Fixed dropped fast clicks on Prev/Next & mouse side buttons:** Handled `WM_LBUTTONDBLCLK` over HUD controls in `runtime.rs` (running `handle_hud_click` on repeatable buttons like `PrevImage`/`NextImage` and toggling maximize on `TopBarBackground`), handled `WM_XBUTTONDBLCLK` in `window.rs` for rapid mouse Back/Forward clicks, and woke HUD activity on mouse clicks.
+  - **Eliminated UI-thread stalls & redundant work during navigation:** Added zero-cost in-place target retargeting (`ActiveFileWatcher::set_target_file`) so scrolling within a folder no longer blocks the UI thread on `JoinHandle::join()` or respawns an OS thread; coalesced navigation command bursts and queued `ImageDecoded` GPU uploads in `runtime.rs`; honored `AppCommand::RequestRedraw` on navigation; displayed `folder.current_path()` immediately in the top bar; skipped redundant `MouseMove` redraws/pixel probes when the Inspector is closed; skipped full-buffer alpha scans on opaque PNGs and removed a wasted `img.clone()` in `transform_decoded_view`.
+  - **Optimized Filmstrip thumbnails:** Made `ThumbWorker` lazy-spawn on first open, prioritized EXIF fast-preview decoding (`extract_fast_preview`) over full-resolution decode, added mid-batch preemption on scroll, and replaced the 160-entry blanket clear with synchronized 96-entry distance-based eviction across `AppController`, `ThumbWorker`, and `D2dOverlay`.
+  - **Added regression & stress tests:** Verified bounded concurrency, out-of-window eviction, in-flight coalescing, `Arc::ptr_eq` zero-copy sharing, oversized-image non-pinning, same-folder watcher retargeting, `WM_XBUTTONDBLCLK`/`WM_LBUTTONDBLCLK`, immediate navigation redraws, and D3D11 in-place reuse + reallocation.
+- **Files:**
+  - `crates/vitro-core/src/config.rs` — default `cache_mb = 128`, clamp `16..=2048`
+  - `crates/vitro-core/src/messages.rs` — `AppEvent::ImageDecoded` uses `Arc<DecodedImage>`
+  - `crates/vitro-decode/src/prefetch.rs` — zero-copy `Arc`, sliding-window eviction outside lock, concurrency caps, in-flight coalescing
+  - `crates/vitro-decode/src/tier1.rs` — skip alpha pixel scan on opaque PNG colorspaces
+  - `crates/vitro-decode/src/export.rs` — avoid cloning full mip chain in `transform_decoded_view`
+  - `crates/vitro-decode/tests/decode_tests.rs` — rapid-scrub RAM/concurrency/coalescing stress test
+  - `crates/vitro-win32/src/watcher.rs` — `ActiveFileWatcher::set_target_file` in-place retarget + unit test
+  - `crates/vitro-win32/src/window.rs` — handle `WM_XBUTTONDBLCLK` + double-click unit test
+  - `crates/vitro-gfx/src/device.rs` — `GpuDevice::trim()` via `IDXGIDevice3::Trim`
+  - `crates/vitro-gfx/src/image_pass.rs` — in-place `UpdateSubresource` texture reuse when dimensions/format match
+  - `crates/vitro-gfx/src/renderer.rs` — `trim_gpu_memory()` and automatic `Flush` + `Trim` on texture reallocation / `clear_image`
+  - `crates/vitro-gfx/src/d2d_overlay.rs` — show `folder.current_path()` immediately in top bar; synced 96-entry thumbnail bitmap pruning
+  - `crates/vitro-gfx/tests/warp_visual.rs` — in-place reuse & reallocation visual regression test
+  - `crates/vitro-app/src/controller.rs` — `Arc<DecodedImage>`, `prefetch_window = 2`, immediate `RequestRedraw`, distance-based filmstrip eviction + unit test
+  - `crates/vitro-app/src/thumb_worker.rs` — lazy spawn, EXIF fast-preview first, mid-batch preemption, synced requested pruning
+  - `crates/vitro-app/src/runtime.rs` — double-click HUD click dispatch, navigation burst & GPU upload coalescing, `RequestRedraw` honoring, idle GPU trim, `MouseMove` redraw gating, in-place watcher retargeting
+  - `AGENTS.md`, `PATCH_NOTES.md` — updated architecture notes and patch log
+
 ### 2026-12-31 — `docs: merge dev/0ilen into main, add PATCH_NOTES.md & enforce per-commit logging` (`HeinBeints`)
 - **Edits:**
   - Merged `dev/0ilen` (`aa200aa..c3c11ba`, 7 commits) into `main`.

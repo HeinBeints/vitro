@@ -2,6 +2,7 @@
 //! and asynchronous [`AppEvent`]s into [`AppState`] updates and [`AppCommand`]s.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use vitro_core::{
     AppCommand, AppEvent, AppState, ChannelMode, DecodePriority, DecodedImage, ImageSourceFormat,
@@ -14,7 +15,7 @@ use crate::shortcuts::Action;
 /// instant cursor pixel probing, clipboard `Ctrl+C` copy, and animated frame stepping).
 pub struct AppController {
     pub state: AppState,
-    pub current_image: Option<DecodedImage>,
+    pub current_image: Option<Arc<DecodedImage>>,
     pub last_cursor_px: [f32; 2],
     pub prefetch_window: usize,
     pub pending_hot_reload: bool,
@@ -26,7 +27,7 @@ impl AppController {
             state: AppState::new(config, viewport, dpi),
             current_image: None,
             last_cursor_px: viewport.center(),
-            prefetch_window: 5,
+            prefetch_window: 2,
             pending_hot_reload: false,
         }
     }
@@ -70,18 +71,21 @@ impl AppController {
                 if let Some((_, path, gen)) = self.state.folder.step(-1, true) {
                     let path = path.to_path_buf();
                     cmds.extend(self.request_active_and_prefetch(path, gen));
+                    cmds.push(AppCommand::RequestRedraw);
                 }
             }
             Action::NextImage => {
                 if let Some((_, path, gen)) = self.state.folder.step(1, true) {
                     let path = path.to_path_buf();
                     cmds.extend(self.request_active_and_prefetch(path, gen));
+                    cmds.push(AppCommand::RequestRedraw);
                 }
             }
             Action::FirstImage => {
                 if let Some((_, path, gen)) = self.state.folder.jump_to(0) {
                     let path = path.to_path_buf();
                     cmds.extend(self.request_active_and_prefetch(path, gen));
+                    cmds.push(AppCommand::RequestRedraw);
                 }
             }
             Action::LastImage => {
@@ -89,6 +93,7 @@ impl AppController {
                 if let Some((_, path, gen)) = self.state.folder.jump_to(last) {
                     let path = path.to_path_buf();
                     cmds.extend(self.request_active_and_prefetch(path, gen));
+                    cmds.push(AppCommand::RequestRedraw);
                 }
             }
             Action::TogglePin => {
@@ -394,7 +399,7 @@ impl AppController {
                 }
                 let opened_inspector = self.state.inspector.open;
                 let source_path = image.source_path.clone();
-                self.current_image = Some(*image);
+                self.current_image = Some(image);
                 self.update_cursor_probe(self.last_cursor_px);
 
                 if opened_inspector {
@@ -441,10 +446,7 @@ impl AppController {
             AppEvent::ExifLoaded { generation, exif } => {
                 if generation == self.state.folder.generation() {
                     if let Some(meta) = &mut self.state.active_image {
-                        meta.exif = Some(exif.clone());
-                    }
-                    if let Some(img) = &mut self.current_image {
-                        img.exif = Some(exif);
+                        meta.exif = Some(exif);
                     }
                     cmds.push(AppCommand::RequestRedraw);
                 }
@@ -519,7 +521,7 @@ impl AppController {
                     true,
                 );
                 self.state.on_image_loaded(&img, true);
-                self.current_image = Some(img);
+                self.current_image = Some(Arc::new(img));
                 self.state.hud.show_toast(
                     format!("Pasted {width}x{height} from clipboard"),
                     ToastKind::Success,
@@ -611,8 +613,21 @@ impl AppController {
                 cmds.push(AppCommand::RequestRedraw);
             }
             AppEvent::ThumbnailReady { path, thumb } => {
-                if self.state.filmstrip_thumbs.len() >= 160 {
-                    self.state.filmstrip_thumbs.clear();
+                if self.state.filmstrip_thumbs.len() >= 96 {
+                    // Evict thumbnails farthest from the active folder index instead of clearing all.
+                    let entries = self.state.folder.entries();
+                    let cur = self.state.folder.current_index().unwrap_or(0);
+                    let keep_start = cur.saturating_sub(32);
+                    let keep_end = (cur + 32).min(entries.len().saturating_sub(1));
+                    let keep: std::collections::HashSet<&PathBuf> = if entries.is_empty() {
+                        std::collections::HashSet::new()
+                    } else {
+                        entries[keep_start..=keep_end].iter().collect()
+                    };
+                    self.state.filmstrip_thumbs.retain(|k, _| keep.contains(k));
+                    if self.state.filmstrip_thumbs.len() >= 96 {
+                        self.state.filmstrip_thumbs.clear();
+                    }
                 }
                 self.state.filmstrip_thumbs.insert(path, thumb);
                 cmds.push(AppCommand::RequestRedraw);
@@ -630,6 +645,7 @@ impl AppController {
             if let Some(tcmd) = self.queue_visible_filmstrip_thumbs() {
                 cmds.push(tcmd);
             }
+            cmds.push(AppCommand::RequestRedraw);
         }
         cmds
     }
@@ -813,7 +829,7 @@ mod tests {
         let gen = ctrl.state.folder.generation();
         let ev_cmds = ctrl.handle_event(AppEvent::ImageDecoded {
             generation: gen,
-            image: Box::new(img),
+            image: Arc::new(img),
         });
         assert!(ev_cmds
             .iter()
@@ -892,7 +908,7 @@ mod tests {
         img.source_path = Some(path.clone());
         ctrl.handle_event(AppEvent::ImageDecoded {
             generation: gen,
-            image: Box::new(img),
+            image: Arc::new(img),
         });
         assert!(ctrl.current_image.is_some());
 
@@ -906,5 +922,64 @@ mod tests {
         assert!(ctrl.current_image.is_none());
         assert!(ctrl.state.active_image.is_none());
         assert!(cmds.iter().any(|c| matches!(c, AppCommand::ClearImage)));
+    }
+
+    #[test]
+    fn navigation_emits_immediate_redraw_and_filmstrip_evicts_distant_thumbs() {
+        let mut ctrl =
+            AppController::new(VitroConfig::default(), Viewport::new(1920.0, 1080.0), 96);
+        let entries: Vec<PathBuf> = (0..130)
+            .map(|i| PathBuf::from(format!(r"C:\album\img_{i:03}.jpg")))
+            .collect();
+        ctrl.handle_event(AppEvent::FolderScanned {
+            entries: entries.clone(),
+            active_index: Some(60),
+        });
+
+        let next_cmds = ctrl.dispatch_action(Action::NextImage);
+        assert!(
+            next_cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::RequestRedraw)),
+            "NextImage must emit RequestRedraw for instant title/index feedback"
+        );
+        let prefetch_count = next_cmds
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    AppCommand::DecodeFile {
+                        priority: DecodePriority::Prefetch,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            prefetch_count <= 2,
+            "prefetch fanout should stay tight (<= 2), got {prefetch_count}"
+        );
+
+        // Flood 110 filmstrip thumbnails -> distant entries evict while nearby entries remain
+        for p in entries.iter().take(110) {
+            let thumb = Arc::new(vitro_core::FilmstripThumb {
+                width: 96,
+                height: 64,
+                rgba8: vec![0u8; 96 * 64 * 4],
+            });
+            ctrl.handle_event(AppEvent::ThumbnailReady {
+                path: p.clone(),
+                thumb,
+            });
+        }
+        assert!(
+            ctrl.state.filmstrip_thumbs.len() <= 96,
+            "filmstrip_thumbs exceeded cap: {}",
+            ctrl.state.filmstrip_thumbs.len()
+        );
+        assert!(
+            ctrl.state.filmstrip_thumbs.contains_key(&entries[61]),
+            "active photo thumbnail should remain resident after distant eviction"
+        );
     }
 }

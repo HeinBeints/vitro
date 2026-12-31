@@ -11,7 +11,7 @@ This file is the single-source operational map for AI coding agents and develope
 ### Non-Negotiable Release & Runtime Targets
 - **Pure-Rust build**: **ZERO** C/C++/CMake/NASM/LLVM/`fxc.exe`/`rc.exe`/vcpkg build dependencies. CI audits `cargo tree --workspace --prefix none` and fails if `cc`, `cmake`, `nasm-rs`, `vcpkg`, or `pkg-config` appear.
 - **Zero runtime `d3dcompiler_47.dll` import**: All 10 HLSL shaders are precompiled to DXBC in `crates/vitro-gfx/build.rs` and embedded via `include_bytes!()`. CI verifies imports via `dumpbin /imports`.
-- **Release binary size**: `<= 4.0 MB` target, `<= 4.5 MB` hard CI gate (currently `2.64 MB` / `2,767,360` bytes with `lto = "fat"`, `panic = "abort"`, `strip = "symbols"`, and `opt-level = "z"` for `vitro-win32`, `vitro-gfx`, `vitro-app`).
+- **Release binary size**: `<= 4.0 MB` target, `<= 4.5 MB` hard CI gate (currently `2.65 MB` / `2,782,208` bytes with `lto = "fat"`, `panic = "abort"`, `strip = "symbols"`, and `opt-level = "z"` for `vitro-win32`, `vitro-gfx`, `vitro-app`).
 - **Zero white flash & First-Pixel-First**: Window stays hidden until first `Present(0, 0)` + `DComp::Commit()` completes (`t4`).
 - **Phase 2 Inspector cost**: Strictly `0.00 ms` until triggered by hotkey (`I`/`Tab`/`R`/`G`/`A`/`L`/`T`) or pro format (`.dds`/`.exr`/`.hdr`/`.ktx2`/`.tga`). Verified in CI (`inspector_triggered == false`) and `warp_visual.rs`.
 - **0% idle power**: When springs/animations settle, UI thread blocks in `MsgWaitForMultipleObjectsEx` (`INFINITE` or exact HUD auto-hide timeout).
@@ -65,7 +65,7 @@ vitro-app (binary: vitro.exe)
 | | `tier1.rs`, `orient.rs`, `bmp_ico.rs`, `float16.rs` | Pure-Rust SIMD JPEG (`zune-jpeg` + zero-alloc APP1 EXIF orientation/fast preview), PNG (`zune-png` 8-bit / `png` 16-bit -> `Rgba16Float`), GIF, WebP, BMP/ICO |
 | | `tier2_wic.rs` | Lazy per-thread COM `IWICImagingFactory` for HEIC/AVIF/TIFF/RAW/JXR + ICC/HDR (0 KB binary cost) |
 | | `tier3.rs`, `exif.rs`, `probe.rs`, `export.rs` | Pure-Rust EXR, HDR, TGA, DDS (BC1–BC7 direct VRAM mip pass-through), KTX2 (raw/Zstd/Zlib capped at 256 MiB), lazy `kamadak-exif`, ~100ns single-block BC1–BC7 CPU pixel probe, 90° CW rotation & PNG/WebP/WIC-JPEG export |
-| | `prefetch.rs`, `clipboard.rs` | `DecodePool` generational (`AtomicU64`) ring-buffer prefetcher (2–6 workers, directional bias, `cache_mb` budget) & clipboard decode helpers |
+| | `prefetch.rs`, `clipboard.rs` | `DecodePool` generational (`AtomicU64`) sliding-window prefetcher (2–4 workers, bounded concurrency, zero-copy `Arc<DecodedImage>`, in-flight coalescing, 128 MiB default `cache_mb` budget) & clipboard decode helpers |
 | | `tests/decode_tests.rs` | Format & prefetcher integration tests |
 | **`crates/vitro-win32/src/`** | `window.rs` | Frameless `CreateWindowExW`, DWM Acrylic/Mica (`RtlGetVersion` Win10 fallback), PerMonitorV2 DPI, `WM_NCHITTEST`, `WindowWaker` (`WM_APP_WAKE`), `MsgWaitForMultipleObjectsEx` idle loop |
 | | `folder.rs` | Single-pass `FindFirstFileExW` + Explorer `StrCmpLogicalW` natural sort |
@@ -78,11 +78,11 @@ vitro-app (binary: vitro.exe)
 | | `shaders.rs` | `include_bytes!()` DXBC embeds + `#[repr(C)]` `bytemuck::Pod` cbuffer structs + size assertions |
 | | `device.rs` | `GpuDevice` (`D3D11CreateDevice`, HDR `IDXGIOutput6` detection, `VITRO_FORCE_WARP=1` / `--warp`) |
 | | `swapchain.rs` | `RenderSurface` (DXGI flip-model swapchain + DirectComposition visual tree + waitable object) |
-| | `image_pass.rs` | Texture upload (`validate_mip_subresource`), Phase 0 `VSMain`/`PSMain` quad, `clear_image()` |
+| | `image_pass.rs` | Texture upload (`validate_mip_subresource`, in-place `UpdateSubresource` reuse + `IDXGIDevice3::Trim`), Phase 0 `VSMain`/`PSMain` quad, `clear_image()` |
 | | `glass_hud.rs`, `d2d_overlay.rs` | Phase 1 Dual-Kawase blur pass, `HudLayout` hit-testing, Direct2D/DirectWrite text & histogram curves |
 | | `inspector_pass.rs`, `histogram.rs` | Phase 2 lazy `PSMainInspector`, wrap samplers (`s2`/`s3`), 1024-uint `RWStructuredBuffer` compute histogram + readback |
 | | `renderer.rs` | `D3D11Renderer` facade (`new`, `upload_image`, `init_phase1_hud`, `ensure_phase2_inspector`, `request_immediate_present`, `clear_image`) |
-| | `tests/warp_visual.rs` | 12 headless D3D11 WARP visual & compute regression tests (no physical GPU required) |
+| | `tests/warp_visual.rs` | 14 headless D3D11 WARP visual & compute regression tests (no physical GPU required) |
 | **`crates/vitro-app/src/`** | `build.rs` | Pure-Rust `.res` compiler embedding `packaging/vitro.manifest` + procedural 32x32 & 64x64 glass-prism icon |
 | | `main.rs`, `cli.rs` | Entry point & CLI parsing (`--trace-startup`, `--trace-json`, `--trace-exit`, `--warp`, `--daemon`, `--register`, `--unregister`) |
 | | `runtime.rs` | Phase 0 `run_viewer`, Phase 1 `hydrate_and_run_loop`, Warm Standby `run_warm_standby_daemon` |
@@ -148,10 +148,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 # 2. Pure-Rust dependency audit (must produce zero matches)
 cargo tree --workspace --prefix none | Select-String -Pattern '^(cc|cmake|nasm-rs|vcpkg|pkg-config) '
 
-# 3. Headless D3D11 WARP visual & compute regression suite (12 tests, no GPU needed)
+# 3. Headless D3D11 WARP visual & compute regression suite (14 tests, no GPU needed)
 $env:VITRO_FORCE_WARP = "1"; cargo test -p vitro-gfx --test warp_visual -- --nocapture
 
-# 4. Full workspace test suite (82 tests)
+# 4. Full workspace test suite (87 tests)
 $env:VITRO_FORCE_WARP = "1"; cargo test --workspace
 ```
 

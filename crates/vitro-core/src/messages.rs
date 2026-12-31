@@ -117,10 +117,10 @@ pub enum AppCommand {
 /// Asynchronous events delivered back to `vitro-app` from `vitro-decode`, `vitro-win32`, and `vitro-gfx`.
 #[derive(Debug, Clone)]
 pub enum AppEvent {
-    /// Image decode completed on worker pool.
+    /// Image decode completed on worker pool (zero-copy shared across cache & controller).
     ImageDecoded {
         generation: u64,
-        image: Box<DecodedImage>,
+        image: Arc<DecodedImage>,
     },
     /// Decode failed for a given generation.
     DecodeFailed {

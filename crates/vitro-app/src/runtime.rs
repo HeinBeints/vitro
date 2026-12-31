@@ -150,7 +150,7 @@ pub fn run_viewer(args: CliArgs) -> Result<(), String> {
                 renderer
                     .upload_image(&img)
                     .map_err(|e| format!("Phase 0 texture upload failed: {e}"))?;
-                controller.current_image = Some(img);
+                controller.current_image = Some(Arc::new(img));
             }
             Ok(Err(err)) => {
                 controller
@@ -340,7 +340,7 @@ fn hydrate_and_run_loop(
         if controller.current_image.is_some() {
             init_insp_cmds.push(AppCommand::ComputeHistogram { generation: gen });
         }
-        execute_commands(
+        let _ = execute_commands(
             init_insp_cmds,
             &window,
             &mut renderer,
@@ -401,6 +401,7 @@ fn hydrate_and_run_loop(
     let mut last_hovered: Option<vitro_gfx::HudControl> = None;
     let mut last_drag_pos = [0.0f32; 2];
     let mut needs_redraw = !is_daemon;
+    let mut needs_gpu_trim = false;
     let mut window_visible = !is_daemon;
     let mut warm_vram_stamp: Option<(PathBuf, u64, Option<SystemTime>)> = controller
         .current_image
@@ -429,6 +430,7 @@ fn hydrate_and_run_loop(
         if !live_ok && !is_daemon {
             running = false;
         }
+        let mut batch_cmds = Vec::new();
         for win_ev in win_events.drain(..) {
             let mut cmds = Vec::new();
             match win_ev {
@@ -507,17 +509,28 @@ fn hydrate_and_run_loop(
                             .drag_by(dx, dy, dt, controller.state.viewport);
                         needs_redraw = true;
                     } else {
+                        let was_hidden =
+                            !controller.state.hud.visible || controller.state.hud.opacity < 0.99;
                         let hit = renderer.hit_test_hud(x, y);
                         let hovered = hit.map(|h| h.control);
-                        if hovered != last_hovered {
+                        let hover_changed = hovered != last_hovered;
+                        if hover_changed {
                             last_hovered = hovered;
                             controller.state.hud.hover_dwell_sec = 0.0;
                         }
                         renderer.set_hovered_control(hovered);
                         controller.state.hud.pointer_over_hud = hovered.is_some();
                         window.set_cursor(cursor_for_hud_control(hovered, false));
-                        controller.update_cursor_probe([x, y]);
-                        needs_redraw = true;
+                        if controller.state.inspector.open {
+                            controller.update_cursor_probe([x, y]);
+                            needs_redraw = true;
+                        } else {
+                            controller.last_cursor_px = [x, y];
+                            controller.state.hud.on_pointer_activity();
+                            if hover_changed || was_hidden {
+                                needs_redraw = true;
+                            }
+                        }
                     }
                 }
                 WindowEvent::MouseLeave => {
@@ -550,6 +563,7 @@ fn hydrate_and_run_loop(
                 } => match button {
                     MouseButton::Left => {
                         if pressed {
+                            controller.state.hud.on_pointer_activity();
                             if let Some(hit) = renderer.hit_test_hud(x, y) {
                                 let (hud_cmds, slider_cap, effect) =
                                     handle_hud_click(&mut controller, hit);
@@ -625,9 +639,11 @@ fn hydrate_and_run_loop(
                         needs_redraw = true;
                     }
                     MouseButton::Back if pressed => {
+                        controller.state.hud.on_pointer_activity();
                         cmds.extend(controller.dispatch_action(Action::PrevImage));
                     }
                     MouseButton::Forward if pressed => {
+                        controller.state.hud.on_pointer_activity();
                         cmds.extend(controller.dispatch_action(Action::NextImage));
                     }
                     _ => {}
@@ -638,7 +654,46 @@ fn hydrate_and_run_loop(
                     y,
                     ..
                 } => {
-                    if renderer.hit_test_hud(x, y).is_none() {
+                    controller.state.hud.on_pointer_activity();
+                    if let Some(hit) = renderer.hit_test_hud(x, y) {
+                        if hit.control == vitro_gfx::HudControl::TopBarBackground {
+                            window.toggle_maximize();
+                        } else {
+                            // Treat fast double-clicks on HUD controls (e.g. Prev/Next arrows)
+                            // as a normal click so rapid clicking never drops every second press!
+                            let (hud_cmds, slider_cap, effect) =
+                                handle_hud_click(&mut controller, hit);
+                            cmds.extend(hud_cmds);
+                            active_slider = slider_cap;
+                            match effect {
+                                HudWindowEffect::None => {}
+                                HudWindowEffect::Minimize => window.minimize(),
+                                HudWindowEffect::ToggleMaximize => window.toggle_maximize(),
+                                HudWindowEffect::Close => {
+                                    window.hide();
+                                    if is_daemon {
+                                        window_visible = false;
+                                    } else {
+                                        running = false;
+                                    }
+                                }
+                                HudWindowEffect::StartSystemMove => window.start_system_move(),
+                                HudWindowEffect::RegisterDefaultApp => {
+                                    match register_current_exe(true) {
+                                        Ok(_) => controller.state.hud.show_toast(
+                                            "Registered Vitro (Default Apps opened)",
+                                            ToastKind::Success,
+                                        ),
+                                        Err(e) => controller.state.hud.show_toast(
+                                            format!("Register failed: {e}"),
+                                            ToastKind::Error,
+                                        ),
+                                    }
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
+                    } else {
                         controller.last_cursor_px = [x, y];
                         cmds.extend(controller.dispatch_action(Action::ToggleFitActual));
                     }
@@ -741,8 +796,11 @@ fn hydrate_and_run_loop(
                 _ => {}
             }
 
-            if execute_commands(
-                cmds,
+            batch_cmds.extend(cmds);
+        }
+        if !batch_cmds.is_empty() {
+            let outcome = execute_commands(
+                batch_cmds,
                 &window,
                 &mut renderer,
                 &mut controller,
@@ -753,7 +811,11 @@ fn hydrate_and_run_loop(
                 &mut owned_ipc_server,
                 &mut ipc_rx,
                 waker,
-            ) {
+            );
+            if outcome.redraw_requested {
+                needs_redraw = true;
+            }
+            if outcome.close_requested {
                 if is_daemon {
                     window.hide();
                     window_visible = false;
@@ -763,70 +825,64 @@ fn hydrate_and_run_loop(
             }
         }
 
-        // 2. Drain background decode pool events
+        // 2. Drain background decode pool events (coalescing superseded ImageDecoded payloads
+        //    so we never perform redundant GPU texture uploads during rapid scrubbing!)
+        let mut latest_decoded: Option<(u64, Arc<DecodedImage>)> = None;
+        let mut other_decode_events: Vec<AppEvent> = Vec::new();
+        let active_gen = controller.state.folder.generation();
         while let Some(ev) = decode_pool.try_recv() {
-            let app_ev = match ev {
+            match ev {
                 DecodePoolEvent::ImageDecoded { generation, image } => {
-                    // Upload directly to GPU VRAM if this generation is still active!
-                    if generation >= controller.state.folder.generation() {
-                        if let Err(e) = renderer.upload_image(&image) {
-                            warm_vram_stamp = None;
-                            controller
-                                .state
-                                .hud
-                                .show_toast(format!("GPU upload failed: {e}"), ToastKind::Error);
-                        } else {
-                            warm_vram_stamp =
-                                image.source_path.as_deref().and_then(file_disk_stamp);
-                            if let Some(ref p) = image.source_path {
-                                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                                    window.set_title(&format!("{name} — Vitro"));
-                                }
+                    if generation >= active_gen {
+                        let replace = match &latest_decoded {
+                            None => true,
+                            Some((prev_g, prev_img)) => {
+                                generation > *prev_g
+                                    || (generation == *prev_g
+                                        && (prev_img.is_preview || !image.is_preview))
                             }
+                        };
+                        if replace {
+                            latest_decoded = Some((generation, image));
                         }
                     }
-                    Some(AppEvent::ImageDecoded { generation, image })
                 }
                 DecodePoolEvent::DecodeFailed {
                     generation,
                     path,
                     error,
-                } => Some(AppEvent::DecodeFailed {
+                } => other_decode_events.push(AppEvent::DecodeFailed {
                     generation,
                     path,
                     error,
                 }),
                 DecodePoolEvent::ExifLoaded { generation, exif } => {
-                    Some(AppEvent::ExifLoaded { generation, exif })
+                    other_decode_events.push(AppEvent::ExifLoaded { generation, exif });
                 }
-                DecodePoolEvent::PrefetchCached { .. } => None,
-            };
-
-            if let Some(app_ev) = app_ev {
-                let cmds = controller.handle_event(app_ev);
-                if execute_commands(
-                    cmds,
-                    &window,
-                    &mut renderer,
-                    &mut controller,
-                    &decode_pool,
-                    &file_worker,
-                    &event_tx,
-                    &mut active_watcher,
-                    &mut owned_ipc_server,
-                    &mut ipc_rx,
-                    waker,
-                ) {
-                    running = false;
-                }
-                needs_redraw = true;
+                DecodePoolEvent::PrefetchCached { .. } => {}
             }
         }
-
-        // 3. Drain FileWorker & internal AppEvents
-        while let Ok(app_ev) = event_rx.try_recv() {
+        if let Some((generation, image)) = latest_decoded {
+            if let Err(e) = renderer.upload_image(&image) {
+                warm_vram_stamp = None;
+                controller
+                    .state
+                    .hud
+                    .show_toast(format!("GPU upload failed: {e}"), ToastKind::Error);
+            } else {
+                needs_gpu_trim = true;
+                warm_vram_stamp = image.source_path.as_deref().and_then(file_disk_stamp);
+                if let Some(ref p) = image.source_path {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        window.set_title(&format!("{name} — Vitro"));
+                    }
+                }
+            }
+            other_decode_events.insert(0, AppEvent::ImageDecoded { generation, image });
+        }
+        for app_ev in other_decode_events {
             let cmds = controller.handle_event(app_ev);
-            if execute_commands(
+            let outcome = execute_commands(
                 cmds,
                 &window,
                 &mut renderer,
@@ -838,7 +894,30 @@ fn hydrate_and_run_loop(
                 &mut owned_ipc_server,
                 &mut ipc_rx,
                 waker,
-            ) {
+            );
+            if outcome.close_requested {
+                running = false;
+            }
+            needs_redraw = true;
+        }
+
+        // 3. Drain FileWorker & internal AppEvents
+        while let Ok(app_ev) = event_rx.try_recv() {
+            let cmds = controller.handle_event(app_ev);
+            let outcome = execute_commands(
+                cmds,
+                &window,
+                &mut renderer,
+                &mut controller,
+                &decode_pool,
+                &file_worker,
+                &event_tx,
+                &mut active_watcher,
+                &mut owned_ipc_server,
+                &mut ipc_rx,
+                waker,
+            );
+            if outcome.close_requested {
                 running = false;
             }
             needs_redraw = true;
@@ -902,13 +981,14 @@ fn hydrate_and_run_loop(
                 }
                 load_succeeded = true;
             } else {
-                // Check DecodePool ring-buffer cache first before hitting disk synchronously.
-                let decoded_result: Result<DecodedImage, String> =
+                // Check DecodePool ring-buffer cache first before hitting disk synchronously (zero-copy!).
+                let decoded_result: Result<Arc<DecodedImage>, String> =
                     if let Some(cached) = decode_pool.get_cached(&req.path) {
-                        Ok((*cached).clone())
+                        Ok(cached)
                     } else {
                         HybridDecoder::new()
                             .decode_file(&req.path, false)
+                            .map(Arc::new)
                             .map_err(|e| e.to_string())
                     };
 
@@ -962,7 +1042,7 @@ fn hydrate_and_run_loop(
             // Hydrate lazy Option 2 Inspector (EXIF + GPU Histogram) when auto-opened on pro formats.
             if load_succeeded && controller.state.inspector.open {
                 let insp_cmds = controller.request_inspector_hydration();
-                execute_commands(
+                let _ = execute_commands(
                     insp_cmds,
                     &window,
                     &mut renderer,
@@ -1044,6 +1124,7 @@ fn hydrate_and_run_loop(
                         .cloned()
                         .collect();
                     if !missing.is_empty() {
+                        thumb_worker.prune_requested(&controller.state.filmstrip_thumbs);
                         thumb_worker.request(missing);
                     }
                 }
@@ -1055,6 +1136,10 @@ fn hydrate_and_run_loop(
 
         // 7. Pace active animations via DXGI waitable object OR sleep at 0% CPU when idle!
         if !window_visible {
+            if needs_gpu_trim {
+                renderer.trim_gpu_memory();
+                needs_gpu_trim = false;
+            }
             let _ = vitro_win32::wait_for_events(&[], None);
             let _ = frame_timer.tick();
         } else if animating {
@@ -1065,6 +1150,10 @@ fn hydrate_and_run_loop(
                 let _ = vitro_win32::wait_for_events(&[], Some(4));
             }
         } else {
+            if needs_gpu_trim {
+                renderer.trim_gpu_memory();
+                needs_gpu_trim = false;
+            }
             // Compute optional auto-hide timeout so HUD still fades cleanly without spinning!
             let timeout_ms =
                 if controller.state.hud.visible && !controller.state.hud.pointer_over_hud {
@@ -1091,8 +1180,14 @@ fn hydrate_and_run_loop(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct CommandOutcome {
+    close_requested: bool,
+    redraw_requested: bool,
+}
+
 /// Executes emitted [`AppCommand`]s across `vitro-win32`, `vitro-decode`, `vitro-gfx`, and `FileWorker`.
-/// Returns `true` if `AppCommand::CloseWindow` was requested.
+/// Coalesces navigation bursts so rapid arrow presses/clicks only dispatch the final generation.
 #[allow(clippy::too_many_arguments)]
 fn execute_commands(
     commands: Vec<AppCommand>,
@@ -1106,10 +1201,12 @@ fn execute_commands(
     owned_ipc_server: &mut Option<IpcServer>,
     ipc_rx: &mut Option<Receiver<IpcOpenRequest>>,
     waker: WindowWaker,
-) -> bool {
-    let mut close_requested = false;
+) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    let mut max_cancel_gen: Option<u64> = None;
+    let mut latest_immediate: Option<(PathBuf, u64, bool)> = None;
     let mut prefetch_targets: Vec<PathBuf> = Vec::new();
-    let mut prefetch_gen = controller.state.folder.generation();
+    let mut prefetch_gen: u64 = 0;
 
     for cmd in commands {
         match cmd {
@@ -1120,11 +1217,21 @@ fn execute_commands(
                 load_exif,
             } => match priority {
                 DecodePriority::Immediate => {
-                    decode_pool.request_decode(path, generation, load_exif);
+                    let take = latest_immediate
+                        .as_ref()
+                        .is_none_or(|(_, g, _)| generation >= *g);
+                    if take {
+                        latest_immediate = Some((path, generation, load_exif));
+                    }
                 }
                 DecodePriority::Prefetch => {
-                    prefetch_gen = generation;
-                    prefetch_targets.push(path);
+                    if generation > prefetch_gen {
+                        prefetch_gen = generation;
+                        prefetch_targets.clear();
+                        prefetch_targets.push(path);
+                    } else if generation == prefetch_gen {
+                        prefetch_targets.push(path);
+                    }
                 }
             },
             AppCommand::DecodeBytes {
@@ -1138,7 +1245,8 @@ fn execute_commands(
                 );
             }
             AppCommand::CancelStaleDecodes { min_generation } => {
-                decode_pool.cancel_stale(min_generation);
+                max_cancel_gen =
+                    Some(max_cancel_gen.map_or(min_generation, |g| g.max(min_generation)));
             }
             AppCommand::ScanFolder { active_file } => {
                 file_worker.send(FileWorkerTask::ScanFolder { active_file });
@@ -1539,20 +1647,29 @@ fn execute_commands(
             }
             AppCommand::ClearImage => {
                 renderer.clear_image();
+                outcome.redraw_requested = true;
             }
-            AppCommand::RequestRedraw => {}
+            AppCommand::RequestRedraw => {
+                outcome.redraw_requested = true;
+            }
             AppCommand::CloseWindow => {
-                close_requested = true;
+                outcome.close_requested = true;
             }
         }
     }
 
+    if let Some(min_gen) = max_cancel_gen {
+        decode_pool.cancel_stale(min_gen);
+    }
+    if let Some((path, generation, load_exif)) = latest_immediate {
+        decode_pool.request_decode(path, generation, load_exif);
+    }
     if !prefetch_targets.is_empty() {
         let active = controller.state.folder.current_path().map(PathBuf::from);
         decode_pool.schedule_prefetch_targets(active, prefetch_targets, prefetch_gen);
     }
 
-    close_requested
+    outcome
 }
 
 /// Advances animated GIF/WebP playback timer and uploads the next frame to the GPU when due.
@@ -1621,7 +1738,7 @@ fn apply_view_transform(
                         false,
                     );
                     controller.state.active_image = Some(meta);
-                    controller.current_image = Some(transformed);
+                    controller.current_image = Some(Arc::new(transformed));
                     controller
                         .state
                         .hud
@@ -1644,11 +1761,16 @@ fn start_or_update_watcher(
     event_tx: &Sender<AppEvent>,
     waker: WindowWaker,
 ) {
-    if active_watcher
-        .as_ref()
-        .is_some_and(|(watched, _)| watched == &path)
-    {
-        return;
+    if let Some((watched, watcher)) = active_watcher.as_mut() {
+        if watched == &path {
+            return;
+        }
+        // Zero-cost in-place retarget when scrolling between photos in the same folder:
+        // avoids blocking the UI thread on thread join or spawning a new watcher thread!
+        if watcher.set_target_file(path.clone()) {
+            *watched = path;
+            return;
+        }
     }
     *active_watcher = None;
     let tx = event_tx.clone();

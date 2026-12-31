@@ -208,7 +208,7 @@ pub struct VitroConfig {
     pub backdrop: WindowBackdrop,
     /// Initial transparency backdrop behind alpha-channel images.
     pub default_alpha_backdrop: AlphaBackdrop,
-    /// Maximum decoded prefetch cache budget in MiB (default: 512 MiB).
+    /// Maximum decoded prefetch cache budget in MiB (default: 128 MiB).
     pub cache_mb: usize,
     /// Floating HUD auto-hide delay in seconds.
     pub hud_auto_hide_sec: f32,
@@ -239,7 +239,7 @@ impl Default for VitroConfig {
             window_mode: WindowMode::Multi,
             backdrop: WindowBackdrop::Solid,
             default_alpha_backdrop: AlphaBackdrop::Dark,
-            cache_mb: 512,
+            cache_mb: 128,
             hud_auto_hide_sec: 2.0,
             ui_scale: 1.0,
             theme: UiTheme::Discord,
@@ -342,7 +342,7 @@ impl VitroConfig {
 
     /// Clamps out-of-range numeric preferences to safe operational limits.
     pub fn sanitize(&mut self) {
-        self.cache_mb = self.cache_mb.clamp(32, 8192);
+        self.cache_mb = self.cache_mb.clamp(16, 2048);
         self.hud_auto_hide_sec = self.hud_auto_hide_sec.clamp(0.25, 30.0);
         if !self.ui_scale.is_finite() {
             self.ui_scale = 1.0;
@@ -436,7 +436,7 @@ mode = "copy"
         assert!(cfg.warm_standby);
         assert_eq!(cfg.window_mode, WindowMode::Reuse);
         assert_eq!(cfg.backdrop, WindowBackdrop::Mica);
-        assert_eq!(cfg.cache_mb, 32); // clamped from 4
+        assert_eq!(cfg.cache_mb, 16); // clamped from 4
         let slot1 = cfg.cull_slot(1).expect("slot 1");
         assert_eq!(slot1.label, "Hero");
         assert_eq!(slot1.mode, CullActionMode::Copy);

@@ -1,14 +1,16 @@
 //! Predictive directional ring-buffer prefetcher, decoded cache budgeter,
 //! and generational cancellation worker pool.
 //!
-//! - Worker count capped at `(num_cpus - 1).clamp(2, 6)`.
-//! - Default decoded cache memory budget: `512 MiB` (configurable).
+//! - Worker count capped at `(num_cpus / 2).clamp(2, 4)` with strict concurrency caps
+//!   (`MAX_CONCURRENT_IMMEDIATE = 2`, `MAX_CONCURRENT_PREFETCH = 1`, prefetches pause
+//!   while any active `Immediate` decode is queued or in-flight) to prevent transient
+//!   multi-hundred-MB RAM spikes and keep active navigation unstarved.
+//! - Default decoded cache memory budget: `128 MiB` (configurable), with immediate
+//!   out-of-window sliding eviction and zero-copy `Arc<DecodedImage>` sharing.
 //! - Monotonic `AtomicU64` generation counter drops superseded decodes instantaneously
 //!   during rapid arrow-key scrubbing without stalling the UI/GPU thread.
-//! - Dynamically biases prefetch window:
-//!   - Forward scrub: `[N+1, N+2, N+3]`
-//!   - Backward scrub: `[N-1, N-2, N-3]`
-//!   - Stationary: `[N+1, N-1, N+2, N-2]`
+//! - Coalesces in-flight `Prefetch` and `Immediate` requests for the same path so a
+//!   file is never decoded twice concurrently.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -22,11 +24,20 @@ use vitro_core::{DecodePriority, DecodedImage, ExifSummary, ImageSourceFormat};
 use crate::clipboard::decode_clipboard_bytes;
 use crate::{extract_fast_preview, HybridDecoder, ImageDecoder};
 
-/// Default decoded RAM cache budget (512 MiB).
-pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+/// Default decoded RAM cache budget (128 MiB).
+pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 /// Default number of neighbor files prefetched around the active image.
-pub const DEFAULT_PREFETCH_WINDOW: usize = 4;
+pub const DEFAULT_PREFETCH_WINDOW: usize = 3;
+
+/// Maximum number of concurrent active (`Immediate`) decodes in flight.
+/// Allows one superseding decode to start immediately if an older generation is still finishing,
+/// without letting rapid scrubbing saturate all worker threads and spike RAM.
+const MAX_CONCURRENT_IMMEDIATE: usize = 2;
+
+/// Maximum number of concurrent background `Prefetch` decodes in flight (strictly 1, and only
+/// started when no `Immediate` decode is queued or running).
+const MAX_CONCURRENT_PREFETCH: usize = 1;
 
 /// Scrubbing direction used to dynamically bias predictive prefetch windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,11 +94,11 @@ pub fn compute_prefetch_window(
 /// Configuration for [`DecodePool`].
 #[derive(Clone)]
 pub struct PrefetchConfig {
-    /// Maximum decoded pixel cache memory in bytes (default: 512 MiB).
+    /// Maximum decoded pixel cache memory in bytes (default: 128 MiB).
     pub max_memory_bytes: usize,
-    /// Optional explicit worker count; defaults to `(num_cpus - 1).clamp(2, 6)`.
+    /// Optional explicit worker count; defaults to `(num_cpus / 2).clamp(2, 4)`.
     pub worker_threads: Option<usize>,
-    /// Number of neighbor files to prefetch (default: 4).
+    /// Number of neighbor files to prefetch (default: 3).
     pub prefetch_window: usize,
     /// Emit fast EXIF JPEG preview thumbnails first when decoding JPEGs larger than this threshold.
     /// Set to `0` to disable preview emission.
@@ -113,9 +124,10 @@ impl Default for PrefetchConfig {
 #[derive(Debug, Clone)]
 pub enum DecodePoolEvent {
     /// Decoded image (either full image or fast EXIF preview with `image.is_preview == true`).
+    /// Shared via `Arc` so cache hits and active display perform zero pixel buffer copies.
     ImageDecoded {
         generation: u64,
-        image: Box<DecodedImage>,
+        image: Arc<DecodedImage>,
     },
     /// Decode failed for an immediate active request.
     DecodeFailed {
@@ -173,9 +185,28 @@ impl DecodedCache {
         }
     }
 
-    fn set_protected(&mut self, paths: HashSet<PathBuf>) {
+    /// Updates the active sliding window and immediately prunes all out-of-window entries.
+    /// Returns evicted images so the caller can drop them **outside** the cache mutex.
+    #[must_use]
+    fn set_protected(&mut self, paths: HashSet<PathBuf>) -> Vec<Arc<DecodedImage>> {
         self.protected_paths = paths;
-        self.evict_to_budget(None);
+        let mut evicted = Vec::new();
+        if !self.protected_paths.is_empty() {
+            let stale_keys: Vec<PathBuf> = self
+                .entries
+                .keys()
+                .filter(|p| !self.protected_paths.contains(*p))
+                .cloned()
+                .collect();
+            for key in stale_keys {
+                if let Some(removed) = self.entries.remove(&key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                    evicted.push(removed.image);
+                }
+            }
+        }
+        evicted.extend(self.evict_to_budget(None));
+        evicted
     }
 
     fn get(&mut self, path: &Path) -> Option<Arc<DecodedImage>> {
@@ -191,18 +222,24 @@ impl DecodedCache {
         self.entries.contains_key(path)
     }
 
-    fn insert(&mut self, path: PathBuf, image: Arc<DecodedImage>) {
+    /// Inserts a decoded image into the cache if it fits within `max_bytes`, returning any
+    /// evicted images to be dropped outside the mutex.
+    #[must_use]
+    fn insert(&mut self, path: PathBuf, image: Arc<DecodedImage>) -> Vec<Arc<DecodedImage>> {
+        let mut evicted = Vec::new();
         let bytes = image.memory_bytes().max(1);
         self.clock = self.clock.wrapping_add(1);
         let touch = self.clock;
 
         if let Some(old) = self.entries.remove(&path) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            evicted.push(old.image);
         }
 
-        // Do not cache single images that exceed the entire budget on their own unless empty
-        if bytes > self.max_bytes && !self.entries.is_empty() {
-            return;
+        // Never retain a single image larger than the entire cache budget; the UI thread
+        // already holds its own `Arc<DecodedImage>` while displaying it.
+        if bytes > self.max_bytes {
+            return evicted;
         }
 
         self.total_bytes = self.total_bytes.saturating_add(bytes);
@@ -215,11 +252,14 @@ impl DecodedCache {
                 last_touch: touch,
             },
         );
-        self.evict_to_budget(Some(&keep));
+        evicted.extend(self.evict_to_budget(Some(&keep)));
+        evicted
     }
 
-    fn evict_to_budget(&mut self, pinned: Option<&Path>) {
-        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+    #[must_use]
+    fn evict_to_budget(&mut self, pinned: Option<&Path>) -> Vec<Arc<DecodedImage>> {
+        let mut evicted = Vec::new();
+        while self.total_bytes > self.max_bytes && !self.entries.is_empty() {
             // Prefer evicting non-protected (out-of-window) entries oldest-first,
             // falling back to oldest overall if all cached items are protected.
             let candidate = self
@@ -237,15 +277,18 @@ impl DecodedCache {
             };
             if let Some(removed) = self.entries.remove(&victim) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                evicted.push(removed.image);
             } else {
                 break;
             }
         }
+        evicted
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
+    #[must_use]
+    fn clear(&mut self) -> Vec<Arc<DecodedImage>> {
         self.total_bytes = 0;
+        self.entries.drain().map(|(_, e)| e.image).collect()
     }
 
     fn stats(&self) -> (usize, usize) {
@@ -257,7 +300,11 @@ struct SharedQueue {
     immediate: VecDeque<WorkerJob>,
     prefetch: VecDeque<WorkerJob>,
     exif: VecDeque<WorkerJob>,
-    in_flight_prefetch: HashSet<PathBuf>,
+    /// Tracks every path currently being decoded by a worker thread, mapped to any
+    /// immediate `(generation, load_exif)` waiters waiting on that decode to complete.
+    in_flight_paths: HashMap<PathBuf, Vec<(u64, bool)>>,
+    in_flight_immediate: usize,
+    in_flight_prefetch: usize,
     active_window: HashSet<PathBuf>,
     shutdown: bool,
 }
@@ -268,20 +315,86 @@ impl SharedQueue {
             immediate: VecDeque::new(),
             prefetch: VecDeque::new(),
             exif: VecDeque::new(),
-            in_flight_prefetch: HashSet::new(),
+            in_flight_paths: HashMap::new(),
+            in_flight_immediate: 0,
+            in_flight_prefetch: 0,
             active_window: HashSet::new(),
             shutdown: false,
         }
     }
 
-    fn pop_next(&mut self) -> Option<WorkerJob> {
-        if let Some(job) = self.immediate.pop_front() {
-            return Some(job);
+    fn pop_next(&mut self, min_gen: u64) -> Option<WorkerJob> {
+        // 1. Immediate active decodes take strict priority, capped to prevent stale-decode RAM spikes.
+        if self.in_flight_immediate < MAX_CONCURRENT_IMMEDIATE {
+            while let Some(job) = self.immediate.pop_front() {
+                match &job {
+                    WorkerJob::DecodeFile {
+                        path,
+                        generation,
+                        load_exif,
+                        ..
+                    } => {
+                        if *generation < min_gen {
+                            continue;
+                        }
+                        if let Some(waiters) = self.in_flight_paths.get_mut(path) {
+                            // Another worker (e.g. a prefetch) is already decoding this exact file:
+                            // attach as an immediate waiter instead of decoding it twice!
+                            waiters.push((*generation, *load_exif));
+                            continue;
+                        }
+                        self.in_flight_paths
+                            .insert(path.clone(), vec![(*generation, *load_exif)]);
+                        self.in_flight_immediate += 1;
+                        return Some(job);
+                    }
+                    WorkerJob::DecodeBytes { generation, .. } => {
+                        if *generation < min_gen {
+                            continue;
+                        }
+                        self.in_flight_immediate += 1;
+                        return Some(job);
+                    }
+                    WorkerJob::LoadExif { generation, .. } => {
+                        if *generation < min_gen {
+                            continue;
+                        }
+                        return Some(job);
+                    }
+                }
+            }
         }
-        if let Some(job) = self.exif.pop_front() {
-            return Some(job);
+
+        // 2. Lightweight Phase 2 EXIF metadata requests.
+        while let Some(job) = self.exif.pop_front() {
+            if let WorkerJob::LoadExif { generation, .. } = job {
+                if generation < min_gen {
+                    continue;
+                }
+                return Some(job);
+            }
         }
-        self.prefetch.pop_front()
+
+        // 3. Speculative neighbor prefetch: strictly 1 at a time, and ONLY when no active
+        //    Immediate decode is queued or in-flight so navigation is never starved.
+        if self.immediate.is_empty()
+            && self.in_flight_immediate == 0
+            && self.in_flight_prefetch < MAX_CONCURRENT_PREFETCH
+        {
+            while let Some(job) = self.prefetch.pop_front() {
+                if let WorkerJob::DecodeFile { ref path, .. } = job {
+                    if !self.active_window.contains(path) || self.in_flight_paths.contains_key(path)
+                    {
+                        continue;
+                    }
+                    self.in_flight_paths.insert(path.clone(), Vec::new());
+                    self.in_flight_prefetch += 1;
+                    return Some(job);
+                }
+            }
+        }
+
+        None
     }
 }
 
@@ -336,7 +449,7 @@ impl DecodePool {
             .unwrap_or(4);
         let worker_count = config
             .worker_threads
-            .unwrap_or_else(|| num_cpus.saturating_sub(1).clamp(2, 6))
+            .unwrap_or_else(|| (num_cpus / 2).clamp(2, 4))
             .max(1);
 
         let (result_tx, result_rx) = unbounded();
@@ -372,7 +485,7 @@ impl DecodePool {
         }
     }
 
-    /// Returns the number of active decode worker threads (`(num_cpus - 1).clamp(2, 6)` by default).
+    /// Returns the number of active decode worker threads (`(num_cpus / 2).clamp(2, 4)` by default).
     #[inline]
     pub fn worker_count(&self) -> usize {
         self.worker_count
@@ -413,36 +526,48 @@ impl DecodePool {
             WorkerJob::LoadExif { generation, .. } => *generation >= min_generation,
             _ => true,
         });
+        for waiters in q.in_flight_paths.values_mut() {
+            waiters.retain(|(g, _)| *g >= min_generation);
+        }
     }
 
     /// Requests decoding an active image at `path` for `generation`.
     ///
     /// If `path` is already present in the ring-buffer cache, emits `ImageDecoded`
-    /// instantaneously on the result channel without touching the worker queue!
+    /// instantaneously via zero-copy `Arc::clone` without touching the worker queue!
     pub fn request_decode(&self, path: PathBuf, generation: u64, load_exif: bool) {
         self.cancel_stale(generation);
 
-        // Instantaneous cache hit path!
+        // Instantaneous zero-copy cache hit path!
         let cached = {
             let mut cache = self.shared.cache.lock().expect("cache lock poisoned");
             cache.get(&path)
         };
         if let Some(img) = cached {
             if !self.shared.is_stale(generation) {
-                let mut cloned = (*img).clone();
-                if load_exif && cloned.exif.is_none() {
+                if load_exif && img.exif.is_none() {
                     self.request_exif(path, generation);
                 }
-                cloned.is_preview = false;
                 self.shared.emit(DecodePoolEvent::ImageDecoded {
                     generation,
-                    image: Box::new(cloned),
+                    image: img,
                 });
                 return;
             }
         }
 
         let mut q = self.shared.queue_lock.lock().expect("queue lock poisoned");
+        // Coalesce with an already-in-flight decode (e.g. a prefetch halfway done) to avoid
+        // decoding the exact same file twice in parallel.
+        if let Some(waiters) = q.in_flight_paths.get_mut(&path) {
+            waiters.push((generation, load_exif));
+            return;
+        }
+        // Promote out of pending prefetch queue if present.
+        q.prefetch.retain(|job| match job {
+            WorkerJob::DecodeFile { path: p, .. } => p != &path,
+            _ => true,
+        });
         q.immediate.push_back(WorkerJob::DecodeFile {
             path,
             generation,
@@ -537,25 +662,28 @@ impl DecodePool {
             window_set.insert(active);
         }
 
-        // Update cache protection set so out-of-window images evict before active neighbors
-        {
+        // Update sliding window & immediately prune out-of-window entries; drop evicted
+        // buffers strictly outside the cache mutex so the UI thread never blocks on VirtualFree.
+        let (evicted, cached_targets): (Vec<Arc<DecodedImage>>, HashSet<PathBuf>) = {
             let mut cache = self.shared.cache.lock().expect("cache lock poisoned");
-            cache.set_protected(window_set.clone());
-        }
+            let ev = cache.set_protected(window_set.clone());
+            let present: HashSet<PathBuf> = targets
+                .iter()
+                .filter(|t| cache.contains(t))
+                .cloned()
+                .collect();
+            (ev, present)
+        };
+        drop(evicted);
 
         let mut q = self.shared.queue_lock.lock().expect("queue lock poisoned");
-        q.active_window = window_set.clone();
+        q.active_window = window_set;
 
-        // Prune queued prefetch jobs that fell outside the active window
-        q.prefetch.retain(|job| match job {
-            WorkerJob::DecodeFile { path, .. } => window_set.contains(path),
-            _ => false,
-        });
-
-        let cache = self.shared.cache.lock().expect("cache lock poisoned");
+        // Replace pending prefetch queue with the freshly prioritized window order.
+        q.prefetch.clear();
         let mut added = 0usize;
         for target in targets {
-            if cache.contains(&target) || q.in_flight_prefetch.contains(&target) {
+            if cached_targets.contains(&target) || q.in_flight_paths.contains_key(&target) {
                 continue;
             }
             let already_queued = q.prefetch.iter().any(|job| match job {
@@ -572,10 +700,10 @@ impl DecodePool {
                 added += 1;
             }
         }
-        drop(cache);
 
-        if added > 0 {
-            self.shared.queue_cv.notify_all();
+        // Wake at most 1 worker for prefetching (and only when no Immediate decode is active).
+        if added > 0 && q.immediate.is_empty() && q.in_flight_immediate == 0 {
+            self.shared.queue_cv.notify_one();
         }
     }
 
@@ -599,11 +727,11 @@ impl DecodePool {
 
     /// Empties the decoded cache (e.g. on memory pressure or folder switch).
     pub fn clear_cache(&self) {
-        self.shared
-            .cache
-            .lock()
-            .expect("cache lock poisoned")
-            .clear();
+        let evicted = {
+            let mut cache = self.shared.cache.lock().expect("cache lock poisoned");
+            cache.clear()
+        };
+        drop(evicted);
     }
 }
 
@@ -624,6 +752,60 @@ impl Drop for DecodePool {
     }
 }
 
+/// RAII guard ensuring in-flight accounting is always cleaned up and waiting workers are
+/// notified even on early return or decoder panic.
+struct InFlightGuard<'a> {
+    shared: &'a PoolShared,
+    path: Option<PathBuf>,
+    is_immediate: bool,
+    disarmed: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn new(shared: &'a PoolShared, path: Option<PathBuf>, is_immediate: bool) -> Self {
+        Self {
+            shared,
+            path,
+            is_immediate,
+            disarmed: false,
+        }
+    }
+
+    fn finish_and_take_waiters(mut self) -> Vec<(u64, bool)> {
+        self.disarmed = true;
+        let mut q = self.shared.queue_lock.lock().expect("queue lock poisoned");
+        if self.is_immediate {
+            q.in_flight_immediate = q.in_flight_immediate.saturating_sub(1);
+        } else {
+            q.in_flight_prefetch = q.in_flight_prefetch.saturating_sub(1);
+        }
+        let waiters = self
+            .path
+            .as_ref()
+            .and_then(|p| q.in_flight_paths.remove(p))
+            .unwrap_or_default();
+        self.shared.queue_cv.notify_all();
+        waiters
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut q = self.shared.queue_lock.lock().expect("queue lock poisoned");
+            if self.is_immediate {
+                q.in_flight_immediate = q.in_flight_immediate.saturating_sub(1);
+            } else {
+                q.in_flight_prefetch = q.in_flight_prefetch.saturating_sub(1);
+            }
+            if let Some(ref p) = self.path {
+                q.in_flight_paths.remove(p);
+            }
+            self.shared.queue_cv.notify_all();
+        }
+    }
+}
+
 fn worker_loop(shared: Arc<PoolShared>) {
     loop {
         let job = {
@@ -632,15 +814,8 @@ fn worker_loop(shared: Arc<PoolShared>) {
                 if q.shutdown {
                     return;
                 }
-                if let Some(job) = q.pop_next() {
-                    if let WorkerJob::DecodeFile {
-                        ref path,
-                        priority: DecodePriority::Prefetch,
-                        ..
-                    } = job
-                    {
-                        q.in_flight_prefetch.insert(path.clone());
-                    }
+                let min_gen = shared.current_gen.load(Ordering::Acquire);
+                if let Some(job) = q.pop_next(min_gen) {
                     break job;
                 }
                 q = shared.queue_cv.wait(q).expect("queue condvar poisoned");
@@ -671,6 +846,31 @@ fn worker_loop(shared: Arc<PoolShared>) {
     }
 }
 
+fn latest_active_waiter(shared: &PoolShared, waiters: &[(u64, bool)]) -> Option<(u64, bool)> {
+    let min_gen = shared.current_gen.load(Ordering::Acquire);
+    let mut best_gen: Option<u64> = None;
+    let mut want_exif = false;
+    for &(g, exif) in waiters {
+        if g >= min_gen {
+            match best_gen {
+                Some(cur) if g > cur => {
+                    best_gen = Some(g);
+                    want_exif = exif;
+                }
+                Some(cur) if g == cur => {
+                    want_exif |= exif;
+                }
+                None => {
+                    best_gen = Some(g);
+                    want_exif = exif;
+                }
+                _ => {}
+            }
+        }
+    }
+    best_gen.map(|g| (g, want_exif))
+}
+
 fn handle_decode_file(
     shared: &PoolShared,
     path: PathBuf,
@@ -678,23 +878,20 @@ fn handle_decode_file(
     priority: DecodePriority,
     load_exif: bool,
 ) {
-    // Immediate staleness check before touching disk
-    match priority {
-        DecodePriority::Immediate => {
-            if shared.is_stale(generation) {
-                return;
-            }
-        }
-        DecodePriority::Prefetch => {
-            let in_window = {
-                let q = shared.queue_lock.lock().expect("queue lock poisoned");
-                q.active_window.contains(&path)
-            };
-            if !in_window && shared.is_stale(generation) {
-                clear_in_flight(shared, &path);
-                return;
-            }
-        }
+    let is_immediate = priority == DecodePriority::Immediate;
+    let guard = InFlightGuard::new(shared, Some(path.clone()), is_immediate);
+
+    // Quick staleness check before touching disk (preserving coalesced newer waiters!)
+    let still_needed = {
+        let q = shared.queue_lock.lock().expect("queue lock poisoned");
+        let has_waiter = q
+            .in_flight_paths
+            .get(&path)
+            .is_some_and(|w| latest_active_waiter(shared, w).is_some());
+        has_waiter || (!is_immediate && q.active_window.contains(&path))
+    };
+    if !still_needed {
+        return;
     }
 
     // Double-check cache before decoding (another worker may have finished it)
@@ -703,21 +900,19 @@ fn handle_decode_file(
         cache.get(&path)
     };
     if let Some(img) = already_cached {
-        if priority == DecodePriority::Prefetch {
-            clear_in_flight(shared, &path);
-            return;
-        }
-        if !shared.is_stale(generation) {
-            let mut cloned = (*img).clone();
-            cloned.is_preview = false;
-            let need_exif = load_exif && cloned.exif.is_none();
+        let waiters = guard.finish_and_take_waiters();
+        if let Some((gen, want_exif)) = latest_active_waiter(shared, &waiters) {
+            let need_exif = want_exif && img.exif.is_none();
             shared.emit(DecodePoolEvent::ImageDecoded {
-                generation,
-                image: Box::new(cloned),
+                generation: gen,
+                image: img,
             });
             if need_exif {
                 let mut q = shared.queue_lock.lock().expect("queue lock poisoned");
-                q.exif.push_back(WorkerJob::LoadExif { path, generation });
+                q.exif.push_back(WorkerJob::LoadExif {
+                    path,
+                    generation: gen,
+                });
                 shared.queue_cv.notify_one();
             }
         }
@@ -725,7 +920,7 @@ fn handle_decode_file(
     }
 
     // Optional fast EXIF thumbnail preview for huge JPEGs on Immediate requests
-    if priority == DecodePriority::Immediate && shared.preview_threshold > 0 {
+    if is_immediate && shared.preview_threshold > 0 {
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.len() >= shared.preview_threshold {
                 if let Some(mut preview) = extract_fast_preview(&path) {
@@ -734,7 +929,7 @@ fn handle_decode_file(
                     if !shared.is_stale(generation) {
                         shared.emit(DecodePoolEvent::ImageDecoded {
                             generation,
-                            image: Box::new(preview),
+                            image: Arc::new(preview),
                         });
                     }
                 }
@@ -742,59 +937,70 @@ fn handle_decode_file(
         }
     }
 
-    if priority == DecodePriority::Immediate && shared.is_stale(generation) {
-        return;
+    if is_immediate {
+        let has_waiter = {
+            let q = shared.queue_lock.lock().expect("queue lock poisoned");
+            q.in_flight_paths
+                .get(&path)
+                .is_some_and(|w| latest_active_waiter(shared, w).is_some())
+        };
+        if !has_waiter {
+            return;
+        }
     }
 
-    // Run full decode
+    // Run full decode (never holding any mutex!)
     let result = shared.decoder.decode_file(&path, load_exif);
 
-    if priority == DecodePriority::Prefetch {
-        clear_in_flight(shared, &path);
-    }
+    // Finalize in-flight state & collect any immediate waiters (including coalesced promotions)
+    let waiters = guard.finish_and_take_waiters();
+    let active_waiter = latest_active_waiter(shared, &waiters);
 
     match result {
         Ok(decoded) => {
             let mem = decoded.memory_bytes();
             let arc_img = Arc::new(decoded);
 
-            // Cache result unless it was a stale prefetch no longer in window
-            let should_cache = match priority {
-                DecodePriority::Immediate => !shared.is_stale(generation),
-                DecodePriority::Prefetch => {
-                    let q = shared.queue_lock.lock().expect("queue lock poisoned");
-                    q.active_window.contains(&path)
-                }
+            // Cache result unless it is both stale AND outside the active window
+            let in_window = {
+                let q = shared.queue_lock.lock().expect("queue lock poisoned");
+                q.active_window.contains(&path)
             };
+            let should_cache = active_waiter.is_some() || in_window;
             if should_cache {
-                let mut cache = shared.cache.lock().expect("cache lock poisoned");
-                cache.insert(path.clone(), Arc::clone(&arc_img));
+                let evicted = {
+                    let mut cache = shared.cache.lock().expect("cache lock poisoned");
+                    cache.insert(path.clone(), Arc::clone(&arc_img))
+                };
+                drop(evicted);
             }
 
-            match priority {
-                DecodePriority::Immediate => {
-                    // Final staleness gate: never emit superseded image to GPU upload queue!
-                    if !shared.is_stale(generation) {
-                        shared.emit(DecodePoolEvent::ImageDecoded {
-                            generation,
-                            image: Box::new((*arc_img).clone()),
-                        });
-                    }
+            if let Some((gen, want_exif)) = active_waiter {
+                let need_exif = want_exif && arc_img.exif.is_none();
+                // Zero-copy Arc emit to UI/GPU upload thread!
+                shared.emit(DecodePoolEvent::ImageDecoded {
+                    generation: gen,
+                    image: arc_img,
+                });
+                if need_exif {
+                    let mut q = shared.queue_lock.lock().expect("queue lock poisoned");
+                    q.exif.push_back(WorkerJob::LoadExif {
+                        path,
+                        generation: gen,
+                    });
+                    shared.queue_cv.notify_one();
                 }
-                DecodePriority::Prefetch => {
-                    if should_cache {
-                        shared.emit(DecodePoolEvent::PrefetchCached {
-                            path,
-                            memory_bytes: mem,
-                        });
-                    }
-                }
+            } else if !is_immediate && should_cache {
+                shared.emit(DecodePoolEvent::PrefetchCached {
+                    path,
+                    memory_bytes: mem,
+                });
             }
         }
         Err(err) => {
-            if priority == DecodePriority::Immediate && !shared.is_stale(generation) {
+            if let Some((gen, _)) = active_waiter {
                 shared.emit(DecodePoolEvent::DecodeFailed {
-                    generation,
+                    generation: gen,
                     path: Some(path),
                     error: err.to_string(),
                 });
@@ -810,6 +1016,7 @@ fn handle_decode_bytes(
     generation: u64,
     is_clipboard: bool,
 ) {
+    let _guard = InFlightGuard::new(shared, None, true);
     if shared.is_stale(generation) {
         return;
     }
@@ -824,7 +1031,7 @@ fn handle_decode_bytes(
     match res {
         Ok(img) => shared.emit(DecodePoolEvent::ImageDecoded {
             generation,
-            image: Box::new(img),
+            image: Arc::new(img),
         }),
         Err(err) => shared.emit(DecodePoolEvent::DecodeFailed {
             generation,
@@ -843,9 +1050,4 @@ fn handle_load_exif(shared: &PoolShared, path: &Path, generation: u64) {
             shared.emit(DecodePoolEvent::ExifLoaded { generation, exif });
         }
     }
-}
-
-fn clear_in_flight(shared: &PoolShared, path: &Path) {
-    let mut q = shared.queue_lock.lock().expect("queue lock poisoned");
-    q.in_flight_prefetch.remove(path);
 }

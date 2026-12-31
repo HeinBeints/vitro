@@ -201,6 +201,15 @@ impl D3D11Renderer {
         self.surface.readback_rgba8(&self.gpu.context)
     }
 
+    /// Flushes pending GPU commands and asks DXGI/WDDM (`IDXGIDevice3::Trim`) to release
+    /// transient driver-pooled staging/upload buffers back to Windows when idle.
+    pub fn trim_gpu_memory(&self) {
+        unsafe {
+            self.gpu.context.Flush();
+        }
+        self.gpu.trim();
+    }
+
     /// Reads back the offscreen HDR `R16G16B16A16_FLOAT` surface as linear `[f32; 4]` pixels.
     pub fn readback_rgba16f(&self) -> Result<Vec<[f32; 4]>, GfxError> {
         self.surface.readback_rgba16f(&self.gpu.context)
@@ -243,11 +252,24 @@ impl VitroRenderer for D3D11Renderer {
     }
 
     fn upload_image(&mut self, image: &DecodedImage) -> Result<(), GfxError> {
-        self.image_pass.upload_image(&self.gpu.device, image)
+        let reallocated =
+            self.image_pass
+                .upload_image(&self.gpu.device, &self.gpu.context, image)?;
+        if reallocated {
+            unsafe {
+                self.gpu.context.Flush();
+            }
+            self.gpu.trim();
+        }
+        Ok(())
     }
 
     fn clear_image(&mut self) {
         self.image_pass.clear_image();
+        unsafe {
+            self.gpu.context.Flush();
+        }
+        self.gpu.trim();
     }
 
     fn request_immediate_present(&mut self) {

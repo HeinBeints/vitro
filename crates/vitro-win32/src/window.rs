@@ -71,9 +71,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
     WM_NCLBUTTONDOWN, WM_PAINT, WM_QUIT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE, XBUTTON1, XBUTTON2,
+    WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE, XBUTTON1, XBUTTON2,
 };
 
 // ---------------------------------------------------------------------------
@@ -1617,7 +1617,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
 
-        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => {
             let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
             let button = if xbtn == XBUTTON1 {
                 Some(MouseButton::Back)
@@ -1630,7 +1630,7 @@ unsafe extern "system" fn main_wnd_proc(
                 let (x, y) = lparam_xy(lparam);
                 inner.push_event(WindowEvent::MouseButton {
                     button,
-                    pressed: msg == WM_XBUTTONDOWN,
+                    pressed: msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK,
                     x: x as f32,
                     y: y as f32,
                     modifiers: current_modifiers(),
@@ -1820,5 +1820,69 @@ mod tests {
         assert_eq!(VirtualKey::from_vk(0x49), VirtualKey::Letter('I'));
         assert_eq!(VirtualKey::from_vk(0xDB), VirtualKey::LeftBracket);
         assert_eq!(VirtualKey::from_vk(0xDD), VirtualKey::RightBracket);
+    }
+
+    #[test]
+    fn rapid_xbutton_and_left_double_clicks_are_never_dropped() {
+        let win = VitroWindow::create(WindowConfig {
+            title: "Vitro DoubleClick Test".into(),
+            width: 640,
+            height: 480,
+            backdrop: WindowBackdrop::Solid,
+            initially_hidden: true,
+        })
+        .expect("create hidden window");
+
+        let hwnd = HWND(win.raw_handle().0 as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(
+                hwnd,
+                WM_XBUTTONDBLCLK,
+                WPARAM((XBUTTON2 as usize) << 16),
+                LPARAM(0),
+            );
+            let _ = PostMessageW(
+                hwnd,
+                WM_XBUTTONDBLCLK,
+                WPARAM((XBUTTON1 as usize) << 16),
+                LPARAM(0),
+            );
+            let _ = PostMessageW(hwnd, WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(0));
+        }
+
+        let mut events = Vec::new();
+        assert!(win.poll_events(&mut events));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                WindowEvent::MouseButton {
+                    button: MouseButton::Forward,
+                    pressed: true,
+                    ..
+                }
+            )),
+            "WM_XBUTTONDBLCLK(XBUTTON2) must emit Forward press"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                WindowEvent::MouseButton {
+                    button: MouseButton::Back,
+                    pressed: true,
+                    ..
+                }
+            )),
+            "WM_XBUTTONDBLCLK(XBUTTON1) must emit Back press"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                WindowEvent::MouseDoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            )),
+            "WM_LBUTTONDBLCLK must emit MouseDoubleClick(Left)"
+        );
     }
 }

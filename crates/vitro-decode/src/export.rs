@@ -103,17 +103,26 @@ pub fn transform_decoded_view(
         });
     }
 
-    let mut out_img = img.clone();
-    if matches!(
-        transform,
-        ViewTransform::RotateCw90 | ViewTransform::RotateCcw90
-    ) {
-        out_img.width = img.height;
-        out_img.height = img.width;
-    }
-    out_img.mips = out_mips;
-    out_img.animation = None;
-    Ok(out_img)
+    let (out_w, out_h) = match transform {
+        ViewTransform::RotateCw90 | ViewTransform::RotateCcw90 => (img.height, img.width),
+        ViewTransform::Rotate180 | ViewTransform::FlipHorizontal | ViewTransform::FlipVertical => {
+            (img.width, img.height)
+        }
+    };
+    Ok(DecodedImage {
+        width: out_w,
+        height: out_h,
+        format: img.format,
+        container: img.container,
+        mips: out_mips,
+        color_space: img.color_space.clone(),
+        has_alpha: img.has_alpha,
+        file_size_bytes: img.file_size_bytes,
+        source_path: img.source_path.clone(),
+        is_preview: img.is_preview,
+        animation: None,
+        exif: img.exif.clone(),
+    })
 }
 
 /// Rotates an uncompressed [`DecodedImage`] 90° clockwise in memory.

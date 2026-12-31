@@ -1574,3 +1574,193 @@ fn prefetcher_immediate_worker_cache_hit_still_triggers_exif() {
         "expected worker cache-hit ExifLoaded when load_exif=true"
     );
 }
+
+struct ConcurrencyTrackingDecoder {
+    delay: Duration,
+    bytes_per_image: usize,
+    active: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl ImageDecoder for ConcurrencyTrackingDecoder {
+    fn decode_file(&self, path: &Path, _load_exif: bool) -> Result<DecodedImage, DecodeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+
+        let side = ((self.bytes_per_image / 4) as f64).sqrt().ceil().max(1.0) as u32;
+        let mut img = DecodedImage::from_rgba8(
+            side,
+            side,
+            vec![77u8; (side as usize) * (side as usize) * 4],
+            ImageSourceFormat::Png,
+            false,
+        );
+        img.source_path = Some(path.to_path_buf());
+        Ok(img)
+    }
+
+    fn decode_bytes(
+        &self,
+        _bytes: &[u8],
+        _hint: ImageSourceFormat,
+        _load_exif: bool,
+    ) -> Result<DecodedImage, DecodeError> {
+        Err(DecodeError::UnsupportedFormat("mock".into()))
+    }
+
+    fn load_exif(&self, _path: &Path) -> Result<Option<ExifSummary>, DecodeError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn rapid_scrubbing_bounds_concurrency_evicts_out_of_window_and_coalesces_inflight() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    // 4 worker threads, 4 MiB per image, 16 MiB budget -> rapid scrubbing across 20 files
+    let pool = DecodePool::with_decoder(
+        Arc::new(ConcurrencyTrackingDecoder {
+            delay: Duration::from_millis(25),
+            bytes_per_image: 4 * 1024 * 1024,
+            active: Arc::clone(&active),
+            peak: Arc::clone(&peak),
+            calls: Arc::clone(&calls),
+        }),
+        PrefetchConfig {
+            max_memory_bytes: 16 * 1024 * 1024,
+            worker_threads: Some(4),
+            prefetch_window: 2,
+            preview_file_size_threshold: 0,
+            wakeup: None,
+        },
+    );
+
+    let files: Vec<PathBuf> = (0..25)
+        .map(|i| PathBuf::from(format!("scrub_ram_{i}.png")))
+        .collect();
+
+    // 1. Rapid forward scrub across 20 photos (far exceeding cache budget if unpruned!)
+    for idx in 0..20usize {
+        let gen = (idx + 1) as u64;
+        pool.request_decode(files[idx].clone(), gen, false);
+        let targets = vec![files[idx + 1].clone(), files[idx + 2].clone()];
+        pool.schedule_prefetch_targets(Some(files[idx].clone()), targets, gen);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    // Wait for final generation (20) to complete and verify Arc zero-copy sharing with cache.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut final_img = None;
+    while std::time::Instant::now() < deadline {
+        if let Ok(DecodePoolEvent::ImageDecoded {
+            generation: 20,
+            image,
+        }) = pool.receiver().recv_timeout(Duration::from_millis(100))
+        {
+            final_img = Some(image);
+            break;
+        }
+    }
+    let final_img = final_img.expect("final scrubbed generation 20 must arrive");
+    let cached = pool
+        .get_cached(&files[19])
+        .expect("final active image must be cached");
+    assert!(
+        Arc::ptr_eq(&final_img, &cached),
+        "ImageDecoded must share the exact Arc allocation with DecodePool cache (zero-copy)"
+    );
+
+    // Concurrency must stay strictly bounded (<= 2 concurrent decodes, never saturating all 4 workers!)
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "peak concurrent decodes {} exceeded bound of 2",
+        peak.load(Ordering::SeqCst)
+    );
+
+    // Out-of-window photos (0..18) must already be pruned immediately!
+    let (count, bytes) = pool.cache_stats();
+    assert!(
+        count <= 3,
+        "sliding window pruning failed: expected <= 3 cached entries, got {count}"
+    );
+    assert!(
+        bytes <= 16 * 1024 * 1024,
+        "cached memory {bytes} exceeded 16 MiB budget"
+    );
+    assert!(
+        pool.get_cached(&files[0]).is_none() && pool.get_cached(&files[10]).is_none(),
+        "stale out-of-window photos must be evicted"
+    );
+
+    // 2. Coalesce in-flight Prefetch + Immediate for the exact same file (zero duplicate decode!)
+    let coalesce_calls = Arc::new(AtomicUsize::new(0));
+    let pool2 = DecodePool::with_decoder(
+        Arc::new(ConcurrencyTrackingDecoder {
+            delay: Duration::from_millis(60),
+            bytes_per_image: 64 * 1024,
+            active: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::clone(&coalesce_calls),
+        }),
+        PrefetchConfig {
+            max_memory_bytes: 8 * 1024 * 1024,
+            worker_threads: Some(2),
+            prefetch_window: 1,
+            preview_file_size_threshold: 0,
+            wakeup: None,
+        },
+    );
+    let target = PathBuf::from("coalesce_me.png");
+    pool2.schedule_prefetch_targets(Some(target.clone()), vec![target.clone()], 1);
+    std::thread::sleep(Duration::from_millis(12));
+    pool2.request_decode(target.clone(), 2, false);
+
+    let ev = pool2
+        .receiver()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("coalesced decode must emit ImageDecoded");
+    assert!(matches!(
+        ev,
+        DecodePoolEvent::ImageDecoded { generation: 2, .. }
+    ));
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        coalesce_calls.load(Ordering::SeqCst),
+        1,
+        "in-flight Prefetch + Immediate for the same path must only decode once"
+    );
+
+    // 3. Single image larger than entire cache budget must NOT be pinned in cache
+    let pool3 = DecodePool::with_decoder(
+        Arc::new(BigMockDecoder {
+            bytes_per_image: 5 * 1024 * 1024,
+        }),
+        PrefetchConfig {
+            max_memory_bytes: 2 * 1024 * 1024,
+            worker_threads: Some(1),
+            prefetch_window: 1,
+            preview_file_size_threshold: 0,
+            wakeup: None,
+        },
+    );
+    pool3.request_decode(PathBuf::from("huge_5mb.png"), 1, false);
+    let huge_ev = pool3
+        .receiver()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("huge image still decodes for display");
+    assert!(matches!(
+        huge_ev,
+        DecodePoolEvent::ImageDecoded { generation: 1, .. }
+    ));
+    assert_eq!(
+        pool3.cache_stats(),
+        (0, 0),
+        "oversized single image exceeding cache budget must not remain pinned in cache"
+    );
+}

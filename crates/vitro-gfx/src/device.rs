@@ -23,7 +23,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput6};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGIOutput6,
+};
 
 use crate::{DisplayColorCaps, GfxError, RendererBackend};
 
@@ -86,6 +88,16 @@ impl GpuDevice {
             dxgi_factory,
             is_warp,
         })
+    }
+
+    /// Asks DXGI / WDDM to discard internal driver-pooled destroyed GPU resources immediately,
+    /// keeping committed private memory low during rapid scrolling across mixed-resolution folders.
+    pub fn trim(&self) {
+        if let Ok(dev3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dev3.Trim();
+            }
+        }
     }
 
     /// Queries the primary output (or output containing the window) via `IDXGIOutput6::GetDesc1()`

@@ -1052,3 +1052,44 @@ fn clear_image_drops_vram_and_renders_blank_canvas() {
         "cleared canvas must render clean Discord Dark graphite backdrop"
     );
 }
+
+#[test]
+fn upload_image_in_place_reuse_and_reallocation_renders_cleanly() {
+    let mut renderer = D3D11Renderer::new_warp_offscreen(64, 64, false).expect("WARP init");
+    let mut state = AppState::new(VitroConfig::default(), Viewport::new(64.0, 64.0), 96);
+
+    // 1. Initial 32x32 red upload
+    let red = make_rgba8_unorm(32, 32, [220u8, 20, 20, 255].repeat(32 * 32));
+    state.on_image_loaded(&red, true);
+    renderer.upload_image(&red).expect("upload red");
+    renderer.render_frame(&state).expect("render red");
+    let px1 = pixel_at(&renderer.readback_rgba8().unwrap(), 64, 32, 32);
+    assert!(px1[0] > 200 && px1[1] < 40, "expected red, got {px1:?}");
+
+    // 2. Same-dimensions 32x32 green upload -> reuses ID3D11Texture2D in-place via UpdateSubresource
+    let green = make_rgba8_unorm(32, 32, [20u8, 220, 30, 255].repeat(32 * 32));
+    state.on_image_loaded(&green, true);
+    renderer
+        .upload_image(&green)
+        .expect("upload green in-place");
+    renderer.render_frame(&state).expect("render green");
+    let px2 = pixel_at(&renderer.readback_rgba8().unwrap(), 64, 32, 32);
+    assert!(
+        px2[1] > 200 && px2[0] < 40,
+        "expected green after in-place reuse, got {px2:?}"
+    );
+
+    // 3. Different-dimensions 16x16 blue upload -> reallocates texture + calls IDXGIDevice3::Trim
+    let blue = make_rgba8_unorm(16, 16, [25u8, 40, 230, 255].repeat(16 * 16));
+    state.on_image_loaded(&blue, true);
+    renderer
+        .upload_image(&blue)
+        .expect("upload blue reallocated");
+    renderer.trim_gpu_memory();
+    renderer.render_frame(&state).expect("render blue");
+    let px3 = pixel_at(&renderer.readback_rgba8().unwrap(), 64, 32, 32);
+    assert!(
+        px3[2] > 200 && px3[1] < 60,
+        "expected blue after reallocation, got {px3:?}"
+    );
+}

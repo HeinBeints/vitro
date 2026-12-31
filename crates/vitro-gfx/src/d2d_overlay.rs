@@ -285,9 +285,14 @@ impl D2dOverlay {
         let fmts = self.formats.as_ref().unwrap();
 
         let filename = state
-            .active_image
-            .as_ref()
-            .and_then(|m| m.source_path.as_ref())
+            .folder
+            .current_path()
+            .or_else(|| {
+                state
+                    .active_image
+                    .as_ref()
+                    .and_then(|m| m.source_path.as_deref())
+            })
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Vitro".to_string());
@@ -1700,12 +1705,17 @@ impl D2dOverlay {
         &mut self,
         path: &PathBuf,
         thumb: &FilmstripThumb,
+        live_thumbs: &HashMap<PathBuf, std::sync::Arc<FilmstripThumb>>,
     ) -> Option<ID2D1Bitmap1> {
         if let Some(bmp) = self.thumb_bitmaps.get(path) {
             return Some(bmp.clone());
         }
-        if self.thumb_bitmaps.len() >= 160 {
-            self.thumb_bitmaps.clear();
+        if self.thumb_bitmaps.len() >= 96 {
+            self.thumb_bitmaps
+                .retain(|k, _| live_thumbs.contains_key(k));
+            if self.thumb_bitmaps.len() >= 96 {
+                self.thumb_bitmaps.clear();
+            }
         }
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -1779,7 +1789,9 @@ impl D2dOverlay {
 
             if let Some(path) = entries.get(idx) {
                 if let Some(thumb) = state.filmstrip_thumbs.get(path) {
-                    if let Some(bmp) = self.get_or_create_thumb_bitmap(path, thumb) {
+                    if let Some(bmp) =
+                        self.get_or_create_thumb_bitmap(path, thumb, &state.filmstrip_thumbs)
+                    {
                         let inset = if is_active { 2.0 * s } else { 1.0 * s };
                         let dst = D2D_RECT_F {
                             left: rect.x + inset,

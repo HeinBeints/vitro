@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::folder::str_to_wide_null;
@@ -30,7 +30,11 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// Handle to a running single-file hot-reload watcher thread.
 /// Dropping it signals the stop event, cancels and drains overlapped I/O, and joins the thread.
+/// Switching to another file in the same directory updates the watched filename in place via
+/// [`Self::set_target_file`] with zero thread teardown or UI-thread blocking.
 pub struct ActiveFileWatcher {
+    watched_dir: PathBuf,
+    target: Arc<Mutex<(PathBuf, String)>>,
     stop_flag: Arc<AtomicBool>,
     #[cfg(windows)]
     stop_event: isize,
@@ -58,6 +62,10 @@ impl ActiveFileWatcher {
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .ok_or_else(|| Win32Error::Api("Target file has no file name".into()))?;
 
+        let target = Arc::new(Mutex::new((target_file, file_name_lower)));
+        let target_bg = Arc::clone(&target);
+        let parent_bg = parent.clone();
+
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_bg = Arc::clone(&stop_flag);
 
@@ -73,9 +81,8 @@ impl ActiveFileWatcher {
             .spawn(move || {
                 #[cfg(windows)]
                 watch_loop_windows(
-                    parent,
-                    target_file,
-                    file_name_lower,
+                    parent_bg,
+                    target_bg,
                     stop_flag_bg,
                     HANDLE(stop_event_raw as *mut core::ffi::c_void),
                     waker,
@@ -83,24 +90,41 @@ impl ActiveFileWatcher {
                 );
                 #[cfg(not(windows))]
                 {
-                    let _ = (
-                        parent,
-                        target_file,
-                        file_name_lower,
-                        stop_flag_bg,
-                        waker,
-                        on_modified,
-                    );
+                    let _ = (parent_bg, target_bg, stop_flag_bg, waker, on_modified);
                 }
             })
             .map_err(Win32Error::Io)?;
 
         Ok(Self {
+            watched_dir: parent,
+            target,
             stop_flag,
             #[cfg(windows)]
             stop_event: stop_event_raw,
             handle: Some(handle),
         })
+    }
+
+    /// Retargets this watcher to `new_file` without restarting the thread if `new_file` lives in
+    /// the exact same parent directory. Returns `true` if retargeted in place, or `false` if the
+    /// directory changed and a new watcher should be started.
+    pub fn set_target_file(&self, new_file: PathBuf) -> bool {
+        let Some(parent) = new_file.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return false;
+        };
+        if parent != self.watched_dir.as_path() {
+            return false;
+        }
+        let Some(name_lower) = new_file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        else {
+            return false;
+        };
+        if let Ok(mut guard) = self.target.lock() {
+            *guard = (new_file, name_lower);
+        }
+        true
     }
 }
 
@@ -124,8 +148,7 @@ impl Drop for ActiveFileWatcher {
 #[cfg(windows)]
 fn watch_loop_windows<F>(
     dir: PathBuf,
-    target_file: PathBuf,
-    target_name_lower: String,
+    target: Arc<Mutex<(PathBuf, String)>>,
     stop_flag: Arc<AtomicBool>,
     stop_event: HANDLE,
     waker: WindowWaker,
@@ -209,14 +232,23 @@ fn watch_loop_windows<F>(
         let raw_bytes =
             unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), byte_len) };
 
-        if buffer_mentions_file(raw_bytes, &target_name_lower) {
+        let (cur_path, cur_name_lower) = match target.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => break,
+        };
+
+        if buffer_mentions_file(raw_bytes, &cur_name_lower) {
             // Short debounce so Photoshop/Blender/GIMP finishes flushing atomic rename/write.
             thread::sleep(std::time::Duration::from_millis(120));
             if stop_flag.load(Ordering::Acquire) {
                 break;
             }
-            on_modified(target_file.clone());
-            waker.wake();
+            // Verify user didn't navigate away during the debounce window.
+            let still_same = target.lock().map(|g| g.0 == cur_path).unwrap_or(false);
+            if still_same {
+                on_modified(cur_path);
+                waker.wake();
+            }
         }
     }
 
@@ -256,4 +288,35 @@ fn buffer_mentions_file(bytes: &[u8], target_name_lower: &str) -> bool {
         offset = offset.saturating_add(info.NextEntryOffset as usize);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RawWindowHandle;
+
+    #[test]
+    fn watcher_retargets_same_directory_in_place_and_rejects_different_dir() {
+        let base = std::env::temp_dir().join(format!("vitro_watch_test_{}", std::process::id()));
+        let dir_a = base.join("folder_a");
+        let dir_b = base.join("folder_b");
+        let _ = std::fs::create_dir_all(&dir_a);
+        let _ = std::fs::create_dir_all(&dir_b);
+
+        let watcher = ActiveFileWatcher::start(
+            dir_a.join("photo_1.png"),
+            WindowWaker::new(RawWindowHandle(0)),
+            |_| {},
+        )
+        .expect("start watcher");
+
+        // Same directory -> zero-cost in-place retarget
+        assert!(watcher.set_target_file(dir_a.join("photo_2.png")));
+        assert!(watcher.set_target_file(dir_a.join("photo_3.png")));
+        // Different directory -> caller must restart watcher for new folder
+        assert!(!watcher.set_target_file(dir_b.join("photo_1.png")));
+
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

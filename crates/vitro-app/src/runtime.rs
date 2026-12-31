@@ -46,18 +46,15 @@ use crate::thumb_worker::ThumbWorker;
 
 /// Runs Vitro in standard single-launch mode (or hands off `<1 ms` to a Warm Standby daemon if active).
 pub fn run_viewer(args: CliArgs) -> Result<(), String> {
-    // Only hand off via Warm Standby IPC when the user explicitly configured single-window Reuse mode.
-    // Default `WindowMode::Multi` allows opening multiple independent Vitro instances side-by-side.
+    // Fast `<1 ms` Warm Standby IPC handoff (zero `vitro.toml` I/O in Phase 0!).
+    // When Warm Standby is off (the default), no IPC pipe exists so this returns `Ok(None)` in
+    // ~0.03 ms and launches an independent multi-instance window automatically. When `--daemon`
+    // or Settings -> Warm Standby is active, the request hands off to the warm pipe immediately.
     if !args.force_warp && !args.trace_exit {
-        let wants_reuse = VitroConfig::default_path()
-            .and_then(|p| VitroConfig::load_or_default(&p).ok())
-            .is_some_and(|c| c.warm_standby && c.window_mode == WindowMode::Reuse);
-        if wants_reuse {
-            if let Some(ref path) = args.image_path {
-                let req = IpcOpenRequest::new(path.clone(), WindowMode::Reuse, args.trace_startup);
-                if let Ok(Some(_ack)) = try_send_open_request(&default_pipe_name(), &req) {
-                    return Ok(());
-                }
+        if let Some(ref path) = args.image_path {
+            let req = IpcOpenRequest::new(path.clone(), WindowMode::Reuse, args.trace_startup);
+            if let Ok(Some(_ack)) = try_send_open_request(&default_pipe_name(), &req) {
+                return Ok(());
             }
         }
     }

@@ -18,6 +18,18 @@ Chronological log (newest first) of every patch, commit, and edit made to **Vitr
 
 ## v0.2.0 (Active Development — Merged to `main`)
 
+### 2026-12-31 — `feat(bench): add PERF_LOG.md regression log, record_perf_log.ps1 & restore zero-I/O Phase 0 Warm IPC` (`HeinBeints`)
+- **Edits:**
+  - Created `PERF_LOG.md` anchored with the `v0.1.0` (`aa200aa`) baseline and a live `v0.2.0` benchmark entry (`70.32 ms` Cold HW, `1.48 ms` Warm IPC, `42.75 ms` Cold WARP, competitor race vs IrfanView/ImageGlass/Windows Photos, plus collapsible "For Nerds" QPC phase breakdown, 4K rapid-scroll RAM/click stress test, decode microbenchmarks, and invariant checks).
+  - Created `benches/record_perf_log.ps1` — one-command pre-upload release benchmarker that rebuilds `target\release\vitro.exe`, runs Cold HW + Warm Standby IPC + Cold WARP + installed competitors + "For Nerds" deep benchmarks on a deterministic 4K gradient fixture matching `v0.1.0`, computes deltas vs `v0.1.0`, and prepends results to `PERF_LOG.md`.
+  - Restored zero-`vitro.toml`-I/O Phase 0 Warm Standby IPC handoff in `crates/vitro-app/src/runtime.rs` so `--daemon` and Settings -> Warm Standby work immediately (`1.48 ms` p50) while preserving default multi-instance windows when Warm Standby is off.
+  - Updated `AGENTS.md` to require running `benches/record_perf_log.ps1` into `PERF_LOG.md` before every release/upload and indexed the new files.
+- **Files:**
+  - `PERF_LOG.md` *(added)* — persistent version-over-version performance log with `v0.1.0` baseline + live `v0.2.0` results
+  - `benches/record_perf_log.ps1` *(added)* — automated pre-upload benchmark & `PERF_LOG.md` logger
+  - `crates/vitro-app/src/runtime.rs` — removed Phase 0 `vitro.toml` disk check before Warm Standby IPC handoff
+  - `AGENTS.md`, `PATCH_NOTES.md` — documented pre-upload perf-log rule and recorded this commit
+
 ### 2026-12-31 — `perf(v0.2.0): slash fast-scroll RAM spikes, fix dropped rapid clicks & remove navigation lag` (`HeinBeints`)
 - **Edits:**
   - **Zero-copy `Arc<DecodedImage>` pipeline:** Switched `DecodePoolEvent::ImageDecoded`, `AppEvent::ImageDecoded`, and `AppController::current_image` from owned `Box<DecodedImage>` / deep-cloned pixel buffers to shared `Arc<DecodedImage>`, eliminating 30–100 MB main-thread/worker `memcpy` stalls and halving active image RAM.

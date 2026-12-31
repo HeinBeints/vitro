@@ -25,6 +25,7 @@ This file is the single-source operational map for AI coding agents and develope
 - **Never commit machine-local config**: Do not commit `.cargo/config.toml`, `target/`, `visual-diffs/`, `benches/results/`, or scratch files.
 - **Keep this file accurate**: Whenever you add/rename a crate, module, HLSL shader/cbuffer, CLI flag, or invariant, update `AGENTS.md` (and `README.md` if user-facing) in the same PR.
 - **Patch Notes (Mandatory on Every Commit)**: Every commit **MUST** update [`PATCH_NOTES.md`](PATCH_NOTES.md) in the same commit. Prepend a new entry under the active release section (newest first) using the template at the top of `PATCH_NOTES.md`, recording the date, commit title, author, a bulleted list of all edits/fixes/features, and every added/modified/removed file. Never leave a commit undocumented in `PATCH_NOTES.md`.
+- **Performance Regression Log (Mandatory Before Every Upload / Release)**: Before uploading a release or opening/merging a feature PR, run `.\benches\record_perf_log.ps1 -Label "<version/change>"` so [`PERF_LOG.md`](PERF_LOG.md) records the build's binary size, Warm Standby IPC, Cold WARP, Cold HW D3D11, competitor comparison, and collapsible "For Nerds" deep stats (QPC phases, 4K rapid-scroll RAM/click stress, `decode_bench`) against the `v0.1.0` baseline.
 
 ---
 
@@ -46,6 +47,7 @@ vitro-app (binary: vitro.exe)
 | **Root** | `Cargo.toml` | Workspace members, shared dependency versions, `[profile.release]` size/speed tuning |
 | | `README.md` | User docs, benchmarks, shortcuts, architecture & optimization guide |
 | | `PATCH_NOTES.md` | Mandatory reverse-chronological log of every commit, patch, and edit (must be updated on every commit) |
+| | `PERF_LOG.md` | Persistent release/update performance regression log vs `v0.1.0` baseline (Warm IPC, Cold WARP/HW, competitors, and collapsible "For Nerds" deep stats) |
 | | `packaging/vitro.manifest` | `PerMonitorV2`, Win10/11 GUID, `asInvoker`, `longPathAware`, UTF-8, `SegmentHeap` |
 | | `packaging/scoop/vitro.json`, `packaging/winget/vitro.yaml` | Scoop & WinGet package manifests |
 | **`.github/workflows/`** | `ci.yml`, `release.yml`, `bench.yml` | Format/clippy/pure-Rust audit/WARP tests/size gate; x64+ARM64 releases; benchmarks |
@@ -90,6 +92,7 @@ vitro-app (binary: vitro.exe)
 | | `file_worker.rs`, `thumb_worker.rs` | Background threads for folder scans, file operations, and async Filmstrip thumbnail generation |
 | **`benches/`** | `decode_bench.rs` | Standalone (`harness = false`) decode & BC7 probe microbenchmarks |
 | | `startup_race.ps1` | Reproducible cold/warm/WARP/competitor startup benchmark harness |
+| | `record_perf_log.ps1` | One-command pre-upload release benchmarker & `PERF_LOG.md` regression logger (includes collapsible "For Nerds" deep suite) |
 
 ---
 
@@ -162,10 +165,11 @@ $exe = Get-Item target\release\vitro.exe; "{0:N2} MB ({1} bytes)" -f ($exe.Lengt
 .\target\release\vitro.exe --warp --trace-json --trace-exit path\to\image.png
 ```
 
-### Microbenchmarks & Startup Race
+### Microbenchmarks, Startup Race & Pre-Upload Perf Log
 ```powershell
 cargo bench -p vitro-decode --bench decode_bench
 .\benches\startup_race.ps1 -ColdRuns 10 -WarmRuns 10 -OutputMarkdown benches\results\race.md
+.\benches\record_perf_log.ps1 -Label "v0.2.x — short description"
 ```
 
 ### Toolchain Notes

@@ -11,7 +11,7 @@ This file is the single-source operational map for AI coding agents and develope
 ### Non-Negotiable Release & Runtime Targets
 - **Pure-Rust build**: **ZERO** C/C++/CMake/NASM/LLVM/`fxc.exe`/`rc.exe`/vcpkg build dependencies. CI audits `cargo tree --workspace --prefix none` and fails if `cc`, `cmake`, `nasm-rs`, `vcpkg`, or `pkg-config` appear.
 - **Zero runtime `d3dcompiler_47.dll` import**: All 10 HLSL shaders are precompiled to DXBC in `crates/vitro-gfx/build.rs` and embedded via `include_bytes!()`. CI verifies imports via `dumpbin /imports`.
-- **Release binary size**: `<= 4.0 MB` target, `<= 4.5 MB` hard CI gate (currently `2.34 MB` / `2,456,576` bytes with `lto = "fat"`, `panic = "abort"`, `strip = "symbols"`, and `opt-level = "z"` for `vitro-win32`, `vitro-gfx`, `vitro-app`).
+- **Release binary size**: `<= 4.0 MB` target, `<= 4.5 MB` hard CI gate (currently `2.64 MB` / `2,767,360` bytes with `lto = "fat"`, `panic = "abort"`, `strip = "symbols"`, and `opt-level = "z"` for `vitro-win32`, `vitro-gfx`, `vitro-app`).
 - **Zero white flash & First-Pixel-First**: Window stays hidden until first `Present(0, 0)` + `DComp::Commit()` completes (`t4`).
 - **Phase 2 Inspector cost**: Strictly `0.00 ms` until triggered by hotkey (`I`/`Tab`/`R`/`G`/`A`/`L`/`T`) or pro format (`.dds`/`.exr`/`.hdr`/`.ktx2`/`.tga`). Verified in CI (`inspector_triggered == false`) and `warp_visual.rs`.
 - **0% idle power**: When springs/animations settle, UI thread blocks in `MsgWaitForMultipleObjectsEx` (`INFINITE` or exact HUD auto-hide timeout).
@@ -24,6 +24,7 @@ This file is the single-source operational map for AI coding agents and develope
 - **Sync first**: Run `git status` and `git pull --rebase origin main` (or merge `origin/main` into your personal branch) before starting new work.
 - **Never commit machine-local config**: Do not commit `.cargo/config.toml`, `target/`, `visual-diffs/`, `benches/results/`, or scratch files.
 - **Keep this file accurate**: Whenever you add/rename a crate, module, HLSL shader/cbuffer, CLI flag, or invariant, update `AGENTS.md` (and `README.md` if user-facing) in the same PR.
+- **Patch Notes (Mandatory on Every Commit)**: Every commit **MUST** update [`PATCH_NOTES.md`](PATCH_NOTES.md) in the same commit. Prepend a new entry under the active release section (newest first) using the template at the top of `PATCH_NOTES.md`, recording the date, commit title, author, a bulleted list of all edits/fixes/features, and every added/modified/removed file. Never leave a commit undocumented in `PATCH_NOTES.md`.
 
 ---
 
@@ -44,6 +45,7 @@ vitro-app (binary: vitro.exe)
 |---|---|---|
 | **Root** | `Cargo.toml` | Workspace members, shared dependency versions, `[profile.release]` size/speed tuning |
 | | `README.md` | User docs, benchmarks, shortcuts, architecture & optimization guide |
+| | `PATCH_NOTES.md` | Mandatory reverse-chronological log of every commit, patch, and edit (must be updated on every commit) |
 | | `packaging/vitro.manifest` | `PerMonitorV2`, Win10/11 GUID, `asInvoker`, `longPathAware`, UTF-8, `SegmentHeap` |
 | | `packaging/scoop/vitro.json`, `packaging/winget/vitro.yaml` | Scoop & WinGet package manifests |
 | **`.github/workflows/`** | `ci.yml`, `release.yml`, `bench.yml` | Format/clippy/pure-Rust audit/WARP tests/size gate; x64+ARM64 releases; benchmarks |
@@ -71,7 +73,7 @@ vitro-app (binary: vitro.exe)
 | | `clipboard.rs` | Alpha-preserving `PNG` + `CF_DIBV5` copy; bounded `PNG`/`CF_DIBV5`/`CF_DIB`/`CF_HDROP` paste |
 | | `ipc.rs` | User-SID DACL Named-Pipe (`\\.\pipe\vitro-ipc-<sid>`) Warm Standby server/client with overlapped I/O |
 | | `register.rs` | Zero-admin HKCU-only default app registration (`--register` / `--unregister`) including per-extension `OpenWithProgids` |
-| | `shell_actions.rs`, `watcher.rs` | Native `IFileSaveDialog` Save/Export, Print (`ShellExecuteW`), `CF_HDROP` Share, and zero-polling overlapped `ReadDirectoryChangesW` live file hot-reload watcher |
+| | `shell_actions.rs`, `watcher.rs`, `updater.rs` | Native `IFileSaveDialog` Save/Export, Print (`ShellExecuteW`), `CF_HDROP` Share, Show in Explorer/Wallpaper/URL, overlapped `ReadDirectoryChangesW` live file hot-reload watcher, and pure-Rust WinHTTP GitHub Releases auto-updater |
 | **`crates/vitro-gfx/src/`** | `build.rs` | Loads `d3dcompiler_47.dll` at build time -> compiles all 10 SM 5.0 entry points to `OUT_DIR/*.dxbc` |
 | | `shaders.rs` | `include_bytes!()` DXBC embeds + `#[repr(C)]` `bytemuck::Pod` cbuffer structs + size assertions |
 | | `device.rs` | `GpuDevice` (`D3D11CreateDevice`, HDR `IDXGIOutput6` detection, `VITRO_FORCE_WARP=1` / `--warp`) |
@@ -85,7 +87,7 @@ vitro-app (binary: vitro.exe)
 | | `main.rs`, `cli.rs` | Entry point & CLI parsing (`--trace-startup`, `--trace-json`, `--trace-exit`, `--warp`, `--daemon`, `--register`, `--unregister`) |
 | | `runtime.rs` | Phase 0 `run_viewer`, Phase 1 `hydrate_and_run_loop`, Warm Standby `run_warm_standby_daemon` |
 | | `controller.rs`, `shortcuts.rs`, `input.rs`, `hud_interact.rs` | Event/command dispatch, keyboard/mouse bindings, HUD/Inspector interaction |
-| | `file_worker.rs` | Background thread for folder scans & file operations |
+| | `file_worker.rs`, `thumb_worker.rs` | Background threads for folder scans, file operations, and async Filmstrip thumbnail generation |
 | **`benches/`** | `decode_bench.rs` | Standalone (`harness = false`) decode & BC7 probe microbenchmarks |
 | | `startup_race.ps1` | Reproducible cold/warm/WARP/competitor startup benchmark harness |
 
